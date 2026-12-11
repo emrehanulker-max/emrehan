@@ -150,13 +150,16 @@ public final class SelfHostedPatcherStorage: NSObject {
   }
 
   public static func bundleURL(forVersion version: String, entryRelativePath: String) -> URL? {
-    guard let releasesRoot = try? releasesDirectoryURL() else {
+    guard let releasesRoot = try? releasesDirectoryURL(),
+          let safeVersion = try? UpdateManifest.validateVersion(version),
+          let safeRelative = try? UpdateManifest.validateRelativePath(entryRelativePath, field: "entryBundleRelativePath") else {
       return nil
     }
-    guard let safeRelative = try? UpdateManifest.validateRelativePath(entryRelativePath, field: "entryBundleRelativePath") else {
+    let versionDir = releasesRoot.appendingPathComponent(safeVersion, isDirectory: true)
+    let releasesPrefix = releasesRoot.standardizedFileURL.path
+    guard versionDir.standardizedFileURL.path.hasPrefix(releasesPrefix + "/") else {
       return nil
     }
-    let versionDir = releasesRoot.appendingPathComponent(version, isDirectory: true)
     let candidate = versionDir.appendingPathComponent(safeRelative, isDirectory: false).standardizedFileURL
     let versionPrefix = versionDir.standardizedFileURL.path
     guard candidate.path.hasPrefix(versionPrefix + "/") else {
@@ -208,7 +211,11 @@ public final class SelfHostedPatcherStorage: NSObject {
       throw PatcherError.invalidManifest("Giriş JS paketi oluşturulamadı: \(iosManifest.entryBundle)")
     }
 
-    let targetVersionDir = releasesDir.appendingPathComponent(manifest.version, isDirectory: true)
+    let safeVersion = try UpdateManifest.validateVersion(manifest.version)
+    let targetVersionDir = releasesDir.appendingPathComponent(safeVersion, isDirectory: true)
+    guard targetVersionDir.standardizedFileURL.path.hasPrefix(releasesDir.standardizedFileURL.path + "/") else {
+      throw PatcherError.invalidManifest("Geçersiz sürüm dizini: \(safeVersion)")
+    }
     if fm.fileExists(atPath: targetVersionDir.path) {
       _ = try fm.replaceItemAt(targetVersionDir, withItemAt: stagingDir)
     } else {
@@ -219,19 +226,20 @@ public final class SelfHostedPatcherStorage: NSObject {
 
     let previousState = readActiveState()
     var nextState = previousState
-    if let existingVersion = previousState.currentVersion, existingVersion != manifest.version {
+    if let existingVersion = previousState.currentVersion, existingVersion != safeVersion {
       nextState.previousVersion = existingVersion
       nextState.previousBuildNumber = previousState.buildNumber
       nextState.previousReleaseHash = previousState.releaseHash
       nextState.previousEntryBundleRelativePath = previousState.entryBundleRelativePath
     }
-    nextState.currentVersion = manifest.version
+    nextState.currentVersion = safeVersion
     nextState.buildNumber = manifest.buildNumber
     nextState.releaseHash = manifest.releaseHash
     nextState.entryBundleRelativePath = iosManifest.entryBundle
     nextState.rolledBackFrom = nil
+    nextState.rolledBackReleaseHash = nil
     nextState.pendingBoot = PendingBootState(
-      version: manifest.version,
+      version: safeVersion,
       buildNumber: manifest.buildNumber,
       releaseHash: manifest.releaseHash,
       attempts: 0,
@@ -240,7 +248,7 @@ public final class SelfHostedPatcherStorage: NSObject {
 
     try writeActiveState(nextState)
 
-    guard let activatedURL = bundleURL(forVersion: manifest.version, entryRelativePath: iosManifest.entryBundle) else {
+    guard let activatedURL = bundleURL(forVersion: safeVersion, entryRelativePath: iosManifest.entryBundle) else {
       throw PatcherError.storageUnavailable("Etkin paket dosyası doğrulanamadı")
     }
     return activatedURL
@@ -259,8 +267,11 @@ public final class SelfHostedPatcherStorage: NSObject {
       pending.attempts += 1
       if pending.attempts >= 2 {
         // 2 consecutive boots failed to confirm health -> roll back before executing broken JS.
-        let badVersion = pending.version
-        state = applyRollbackMutation(to: state, badVersion: badVersion)
+        state = applyRollbackMutation(
+          to: state,
+          badVersion: pending.version,
+          badReleaseHash: pending.releaseHash
+        )
         try? writeActiveState(state)
         cancelWatchdogTimerLocked()
       } else {
@@ -280,8 +291,11 @@ public final class SelfHostedPatcherStorage: NSObject {
     if let fallbackVersion = state.previousVersion,
        let fallbackRelativePath = state.previousEntryBundleRelativePath,
        let fallbackURL = bundleURL(forVersion: fallbackVersion, entryRelativePath: fallbackRelativePath) {
-      let failedVersion = state.currentVersion
-      state = applyRollbackMutation(to: state, badVersion: failedVersion)
+      state = applyRollbackMutation(
+        to: state,
+        badVersion: state.currentVersion,
+        badReleaseHash: state.releaseHash
+      )
       try? writeActiveState(state)
       RCTReloadCommandSetBundleURL(fallbackURL)
       return fallbackURL
@@ -319,7 +333,11 @@ public final class SelfHostedPatcherStorage: NSObject {
       return false
     }
 
-    let reverted = applyRollbackMutation(to: current, badVersion: badVersion)
+    let reverted = applyRollbackMutation(
+      to: current,
+      badVersion: badVersion,
+      badReleaseHash: current.releaseHash
+    )
     do {
       try writeActiveState(reverted)
     } catch {
@@ -363,9 +381,14 @@ public final class SelfHostedPatcherStorage: NSObject {
     }
   }
 
-  private static func applyRollbackMutation(to state: ActiveReleaseState, badVersion: String?) -> ActiveReleaseState {
+  private static func applyRollbackMutation(
+    to state: ActiveReleaseState,
+    badVersion: String?,
+    badReleaseHash: String?
+  ) -> ActiveReleaseState {
     var next = state
     next.rolledBackFrom = badVersion
+    next.rolledBackReleaseHash = badReleaseHash
     next.currentVersion = state.previousVersion
     next.buildNumber = state.previousBuildNumber
     next.releaseHash = state.previousReleaseHash
@@ -404,13 +427,11 @@ public final class SelfHostedPatcherStorage: NSObject {
   }
 }
 
-private final class StreamRangeDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+private final class RangeTransferAttempt: NSObject, URLSessionDataDelegate, @unchecked Sendable {
   private let lock = NSLock()
   private let url: URL
   private let authToken: String
   private let partialURL: URL
-  private let expectedSha256: String
-  private let expectedSize: Int64
   private let onChunkProgress: @Sendable (Int64, Double) -> Void
 
   private var session: URLSession?
@@ -423,6 +444,227 @@ private final class StreamRangeDownloader: NSObject, URLSessionDataDelegate, @un
   private var emaSpeedBytesPerSec: Double = 0
   private var needsRestartFromZero: Bool = false
   private var completed = false
+
+  init(
+    url: URL,
+    authToken: String,
+    partialURL: URL,
+    onChunkProgress: @escaping @Sendable (Int64, Double) -> Void
+  ) {
+    self.url = url
+    self.authToken = authToken
+    self.partialURL = partialURL
+    self.onChunkProgress = onChunkProgress
+  }
+
+  func performTransfer(rangeStart: Int64) async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+    config.urlCache = nil
+    config.timeoutIntervalForRequest = 30
+    config.timeoutIntervalForResource = 300
+
+    var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 30)
+    request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+    if !authToken.isEmpty {
+      request.setValue(authToken, forHTTPHeaderField: "X-Auth-Token")
+      request.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+    }
+    if rangeStart > 0 {
+      request.setValue("bytes=\(rangeStart)-", forHTTPHeaderField: "Range")
+    }
+
+    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+      lock.lock()
+      self.continuation = cont
+      self.currentOffset = rangeStart
+      self.sessionTransferredBytes = 0
+      self.startTimestamp = CFAbsoluteTimeGetCurrent()
+      self.lastProgressEmitTime = 0
+      self.emaSpeedBytesPerSec = 0
+      self.needsRestartFromZero = false
+      self.completed = false
+      let createdSession = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+      self.session = createdSession
+      let task = createdSession.dataTask(with: request)
+      lock.unlock()
+      task.resume()
+    }
+  }
+
+  func urlSession(
+    _ session: URLSession,
+    dataTask: URLSessionDataTask,
+    didReceive response: URLResponse,
+    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+  ) {
+    lock.lock()
+    let isActiveSession = (session === self.session) && !completed
+    lock.unlock()
+    guard isActiveSession else {
+      completionHandler(.cancel)
+      return
+    }
+
+    guard let http = response as? HTTPURLResponse else {
+      finish(with: .failure(PatcherError.httpError(0, "Geçersiz HTTP yanıtı")), fromSession: session)
+      completionHandler(.cancel)
+      return
+    }
+
+    let statusCode = http.statusCode
+    if statusCode == 416 {
+      lock.lock()
+      if session === self.session {
+        needsRestartFromZero = true
+      }
+      lock.unlock()
+      finish(with: .failure(StreamRangeDownloader.PatcherTransferRetry.restartFromZero), fromSession: session)
+      completionHandler(.cancel)
+      return
+    }
+    if statusCode == 401 || statusCode == 403 {
+      finish(with: .failure(PatcherError.unauthorized), fromSession: session)
+      completionHandler(.cancel)
+      return
+    }
+    guard statusCode == 200 || statusCode == 206 else {
+      finish(with: .failure(PatcherError.httpError(statusCode, "Paket indirilemedi")), fromSession: session)
+      completionHandler(.cancel)
+      return
+    }
+
+    let fm = FileManager.default
+    var openError: Error?
+    lock.lock()
+    if session === self.session && !completed {
+      do {
+        if statusCode == 206 && fm.fileExists(atPath: partialURL.path) {
+          let handle = try FileHandle(forUpdating: partialURL)
+          let endOffset = try handle.seekToEnd()
+          self.currentOffset = Int64(endOffset)
+          self.fileHandle = handle
+        } else {
+          if fm.fileExists(atPath: partialURL.path) {
+            try fm.removeItem(at: partialURL)
+          }
+          fm.createFile(atPath: partialURL.path, contents: nil, attributes: nil)
+          let handle = try FileHandle(forWritingTo: partialURL)
+          self.currentOffset = 0
+          self.fileHandle = handle
+        }
+      } catch {
+        openError = error
+      }
+    } else {
+      lock.unlock()
+      completionHandler(.cancel)
+      return
+    }
+    lock.unlock()
+
+    if let openError {
+      finish(with: .failure(PatcherError.storageUnavailable(openError.localizedDescription)), fromSession: session)
+      completionHandler(.cancel)
+      return
+    }
+    completionHandler(.allow)
+  }
+
+  func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+    lock.lock()
+    guard session === self.session, !completed, let handle = fileHandle else {
+      lock.unlock()
+      return
+    }
+    do {
+      try handle.write(contentsOf: data)
+    } catch {
+      lock.unlock()
+      dataTask.cancel()
+      finish(with: .failure(PatcherError.storageUnavailable(error.localizedDescription)), fromSession: session)
+      return
+    }
+
+    currentOffset += Int64(data.count)
+    sessionTransferredBytes += Int64(data.count)
+    let now = CFAbsoluteTimeGetCurrent()
+    let elapsed = max(0.05, now - startTimestamp)
+    let dt = max(0.01, now - (lastProgressEmitTime == 0 ? startTimestamp : lastProgressEmitTime))
+    let instantSpeed = Double(data.count) / dt
+    let avgSpeed = Double(sessionTransferredBytes) / elapsed
+    if emaSpeedBytesPerSec == 0 {
+      emaSpeedBytesPerSec = avgSpeed
+    } else {
+      emaSpeedBytesPerSec = (0.35 * instantSpeed) + (0.65 * emaSpeedBytesPerSec)
+    }
+
+    let shouldEmit = lastProgressEmitTime == 0 || (now - lastProgressEmitTime) >= 0.08
+    if shouldEmit {
+      lastProgressEmitTime = now
+      let offsetSnapshot = currentOffset
+      let speedSnapshot = emaSpeedBytesPerSec
+      lock.unlock()
+      onChunkProgress(offsetSnapshot, speedSnapshot)
+    } else {
+      lock.unlock()
+    }
+  }
+
+  func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    lock.lock()
+    guard session === self.session, !completed else {
+      lock.unlock()
+      return
+    }
+    if let error {
+      let restarting = needsRestartFromZero
+      lock.unlock()
+      if restarting {
+        finish(with: .failure(StreamRangeDownloader.PatcherTransferRetry.restartFromZero), fromSession: session)
+      } else {
+        finish(with: .failure(error), fromSession: session)
+      }
+      return
+    }
+    let finalOffset = currentOffset
+    let finalSpeed = emaSpeedBytesPerSec
+    lock.unlock()
+    onChunkProgress(finalOffset, finalSpeed)
+    finish(with: .success(()), fromSession: session)
+  }
+
+  private func finish(with result: Result<Void, Error>, fromSession callingSession: URLSession) {
+    lock.lock()
+    guard callingSession === self.session, !completed else {
+      lock.unlock()
+      return
+    }
+    completed = true
+    try? fileHandle?.close()
+    fileHandle = nil
+    let cont = continuation
+    continuation = nil
+    let activeSession = session
+    session = nil
+    lock.unlock()
+
+    activeSession?.finishTasksAndInvalidate()
+    cont?.resume(with: result)
+  }
+}
+
+private final class StreamRangeDownloader: @unchecked Sendable {
+  fileprivate enum PatcherTransferRetry: Error {
+    case restartFromZero
+  }
+
+  private let url: URL
+  private let authToken: String
+  private let partialURL: URL
+  private let expectedSha256: String
+  private let expectedSize: Int64
+  private let onChunkProgress: @Sendable (Int64, Double) -> Void
 
   init(
     url: URL,
@@ -458,10 +700,22 @@ private final class StreamRangeDownloader: NSObject, URLSessionDataDelegate, @un
     }
 
     do {
-      try await performTransfer(rangeStart: existingSize)
+      let initialAttempt = RangeTransferAttempt(
+        url: url,
+        authToken: authToken,
+        partialURL: partialURL,
+        onChunkProgress: onChunkProgress
+      )
+      try await initialAttempt.performTransfer(rangeStart: existingSize)
     } catch PatcherTransferRetry.restartFromZero {
       try? fm.removeItem(at: partialURL)
-      try await performTransfer(rangeStart: 0)
+      let restartAttempt = RangeTransferAttempt(
+        url: url,
+        authToken: authToken,
+        partialURL: partialURL,
+        onChunkProgress: onChunkProgress
+      )
+      try await restartAttempt.performTransfer(rangeStart: 0)
     }
 
     do {
@@ -472,181 +726,6 @@ private final class StreamRangeDownloader: NSObject, URLSessionDataDelegate, @un
     }
 
     try Self.promoteVerifiedPartial(partialURL, to: cachedBlobURL)
-  }
-
-  private enum PatcherTransferRetry: Error {
-    case restartFromZero
-  }
-
-  private func performTransfer(rangeStart: Int64) async throws {
-    let config = URLSessionConfiguration.ephemeral
-    config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-    config.urlCache = nil
-    config.timeoutIntervalForRequest = 30
-    config.timeoutIntervalForResource = 300
-
-    var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 30)
-    request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
-    if !authToken.isEmpty {
-      request.setValue(authToken, forHTTPHeaderField: "X-Auth-Token")
-      request.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
-    }
-    if rangeStart > 0 {
-      request.setValue("bytes=\(rangeStart)-", forHTTPHeaderField: "Range")
-    }
-
-    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-      lock.lock()
-      self.continuation = cont
-      self.currentOffset = rangeStart
-      self.sessionTransferredBytes = 0
-      self.startTimestamp = CFAbsoluteTimeGetCurrent()
-      self.lastProgressEmitTime = 0
-      self.emaSpeedBytesPerSec = 0
-      self.needsRestartFromZero = false
-      self.completed = false
-      let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
-      self.session = session
-      let task = session.dataTask(with: request)
-      lock.unlock()
-      task.resume()
-    }
-  }
-
-  func urlSession(
-    _ session: URLSession,
-    dataTask: URLSessionDataTask,
-    didReceive response: URLResponse,
-    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
-  ) {
-    guard let http = response as? HTTPURLResponse else {
-      finish(with: .failure(PatcherError.httpError(0, "Geçersiz HTTP yanıtı")))
-      completionHandler(.cancel)
-      return
-    }
-
-    let statusCode = http.statusCode
-    if statusCode == 416 {
-      lock.lock()
-      needsRestartFromZero = true
-      lock.unlock()
-      finish(with: .failure(PatcherTransferRetry.restartFromZero))
-      completionHandler(.cancel)
-      return
-    }
-    if statusCode == 401 || statusCode == 403 {
-      finish(with: .failure(PatcherError.unauthorized))
-      completionHandler(.cancel)
-      return
-    }
-    guard statusCode == 200 || statusCode == 206 else {
-      finish(with: .failure(PatcherError.httpError(statusCode, "Paket indirilemedi")))
-      completionHandler(.cancel)
-      return
-    }
-
-    let fm = FileManager.default
-    do {
-      lock.lock()
-      defer { lock.unlock() }
-      if statusCode == 206 && fm.fileExists(atPath: partialURL.path) {
-        let handle = try FileHandle(forUpdating: partialURL)
-        let endOffset = try handle.seekToEnd()
-        self.currentOffset = Int64(endOffset)
-        self.fileHandle = handle
-      } else {
-        if fm.fileExists(atPath: partialURL.path) {
-          try fm.removeItem(at: partialURL)
-        }
-        fm.createFile(atPath: partialURL.path, contents: nil, attributes: nil)
-        let handle = try FileHandle(forWritingTo: partialURL)
-        self.currentOffset = 0
-        self.fileHandle = handle
-      }
-      completionHandler(.allow)
-    } catch {
-      finish(with: .failure(PatcherError.storageUnavailable(error.localizedDescription)))
-      completionHandler(.cancel)
-    }
-  }
-
-  func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-    lock.lock()
-    guard let handle = fileHandle else {
-      lock.unlock()
-      return
-    }
-    do {
-      try handle.write(contentsOf: data)
-    } catch {
-      lock.unlock()
-      dataTask.cancel()
-      finish(with: .failure(PatcherError.storageUnavailable(error.localizedDescription)))
-      return
-    }
-
-    currentOffset += Int64(data.count)
-    sessionTransferredBytes += Int64(data.count)
-    let now = CFAbsoluteTimeGetCurrent()
-    let elapsed = max(0.05, now - startTimestamp)
-    let dt = max(0.01, now - (lastProgressEmitTime == 0 ? startTimestamp : lastProgressEmitTime))
-    let instantSpeed = Double(data.count) / dt
-    let avgSpeed = Double(sessionTransferredBytes) / elapsed
-    if emaSpeedBytesPerSec == 0 {
-      emaSpeedBytesPerSec = avgSpeed
-    } else {
-      emaSpeedBytesPerSec = (0.35 * instantSpeed) + (0.65 * emaSpeedBytesPerSec)
-    }
-
-    let shouldEmit = lastProgressEmitTime == 0 || (now - lastProgressEmitTime) >= 0.08
-    if shouldEmit {
-      lastProgressEmitTime = now
-      let offsetSnapshot = currentOffset
-      let speedSnapshot = emaSpeedBytesPerSec
-      lock.unlock()
-      onChunkProgress(offsetSnapshot, speedSnapshot)
-    } else {
-      lock.unlock()
-    }
-  }
-
-  func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-    if let error {
-      lock.lock()
-      let restarting = needsRestartFromZero
-      lock.unlock()
-      if restarting {
-        finish(with: .failure(PatcherTransferRetry.restartFromZero))
-      } else {
-        finish(with: .failure(error))
-      }
-      return
-    }
-    lock.lock()
-    let finalOffset = currentOffset
-    let finalSpeed = emaSpeedBytesPerSec
-    lock.unlock()
-    onChunkProgress(finalOffset, finalSpeed)
-    finish(with: .success(()))
-  }
-
-  private func finish(with result: Result<Void, Error>) {
-    lock.lock()
-    if completed {
-      lock.unlock()
-      return
-    }
-    completed = true
-    try? fileHandle?.close()
-    fileHandle = nil
-    let cont = continuation
-    continuation = nil
-    let activeSession = session
-    session = nil
-    lock.unlock()
-
-    activeSession?.finishTasksAndInvalidate()
-    cont?.resume(with: result)
   }
 
   static func fileSizeIfExists(_ url: URL) -> Int64 {
@@ -838,19 +917,30 @@ public final class SelfHostedPatcherCoordinator {
       active.releaseHash == manifest.releaseHash &&
       SelfHostedPatcherStorage.bundleURL(forVersion: manifest.version, entryRelativePath: iosManifest.entryBundle) != nil
 
-    if !force && isAlreadyActive {
+    let isKnownBrokenRollback: Bool
+    if let rolledHash = active.rolledBackReleaseHash, !rolledHash.isEmpty {
+      isKnownBrokenRollback = (manifest.releaseHash == rolledHash)
+    } else if let rolledVersion = active.rolledBackFrom, !rolledVersion.isEmpty {
+      isKnownBrokenRollback = (manifest.version == rolledVersion)
+    } else {
+      isKnownBrokenRollback = false
+    }
+
+    if !force && (isAlreadyActive || isKnownBrokenRollback) {
       let idleSnapshot = PatcherProgressSnapshot(
-        phase: .idle,
+        phase: isKnownBrokenRollback ? .rollback : .idle,
         version: manifest.version,
         buildNumber: manifest.buildNumber,
         currentFile: nil,
-        filesCompleted: iosManifest.files.count,
-        totalFiles: iosManifest.files.count,
+        filesCompleted: isAlreadyActive ? iosManifest.files.count : 0,
+        totalFiles: isAlreadyActive ? iosManifest.files.count : 0,
         downloadedBytes: 0,
         totalBytes: 0,
-        percent: 100,
+        percent: isAlreadyActive ? 100 : 0,
         speedBytesPerSec: 0,
-        statusText: "Uygulama güncel",
+        statusText: isKnownBrokenRollback
+          ? "Hatalı sürüm (v\(manifest.version)) geri alındı; yeni yama bekleniyor"
+          : "Uygulama güncel",
         errorMessage: nil
       )
       emitProgress(idleSnapshot)
@@ -862,7 +952,7 @@ public final class SelfHostedPatcherCoordinator {
         "version": manifest.version,
         "buildNumber": manifest.buildNumber,
         "downloadedFiles": 0,
-        "skippedFiles": iosManifest.files.count,
+        "skippedFiles": isAlreadyActive ? iosManifest.files.count : 0,
       ]
     }
 
@@ -1168,6 +1258,7 @@ public final class SelfHostedPatcherModule: Module {
         "buildNumber": active.buildNumber ?? NSNull(),
         "releaseHash": active.releaseHash ?? NSNull(),
         "rolledBackFrom": active.rolledBackFrom ?? NSNull(),
+        "rolledBackReleaseHash": active.rolledBackReleaseHash ?? NSNull(),
         "storagePath": storagePath,
       ]
     }

@@ -157,10 +157,7 @@ public struct UpdateManifest: Codable, Sendable, Equatable {
     guard schemaVersion == 1 else {
       throw PatcherError.invalidManifest("Desteklenmeyen manifest sürümü: \(schemaVersion)")
     }
-    let cleanVersion = version.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cleanVersion.isEmpty else {
-      throw PatcherError.invalidManifest("Manifest sürüm alanı boş olamaz")
-    }
+    _ = try Self.validateVersion(version)
     guard Self.isValidSha256Hex(releaseHash) else {
       throw PatcherError.invalidManifest("Manifest releaseHash SHA-256 biçimi geçersiz")
     }
@@ -214,6 +211,30 @@ public struct UpdateManifest: Codable, Sendable, Equatable {
     return false
   }
 
+  public static func validateVersion(_ rawVersion: String) throws -> String {
+    let cleaned = rawVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleaned.isEmpty else {
+      throw PatcherError.invalidManifest("Manifest sürüm alanı boş olamaz")
+    }
+    guard !cleaned.hasPrefix("."),
+          !cleaned.contains(".."),
+          !cleaned.contains("/"),
+          !cleaned.contains("\\"),
+          !cleaned.contains("\0") else {
+      throw PatcherError.invalidManifest("Geçersiz sürüm yolu karakteri: \(cleaned)")
+    }
+    let isSafeAscii = cleaned.unicodeScalars.allSatisfy { scalar in
+      (scalar >= "A" && scalar <= "Z") ||
+      (scalar >= "a" && scalar <= "z") ||
+      (scalar >= "0" && scalar <= "9") ||
+      scalar == "." || scalar == "_" || scalar == "+" || scalar == "-"
+    }
+    guard isSafeAscii else {
+      throw PatcherError.invalidManifest("Sürüm adı yalnızca güvenli karakterler içerebilir: \(cleaned)")
+    }
+    return cleaned
+  }
+
   public static func validateRelativePath(_ rawPath: String, field: String) throws -> String {
     let cleaned = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !cleaned.isEmpty else {
@@ -254,6 +275,7 @@ public struct ActiveReleaseState: Codable, Sendable, Equatable {
   public var previousReleaseHash: String?
   public var previousEntryBundleRelativePath: String?
   public var rolledBackFrom: String?
+  public var rolledBackReleaseHash: String?
   public var pendingBoot: PendingBootState?
   public var updatedAt: String
 
@@ -268,6 +290,7 @@ public struct ActiveReleaseState: Codable, Sendable, Equatable {
       previousReleaseHash: nil,
       previousEntryBundleRelativePath: nil,
       rolledBackFrom: nil,
+      rolledBackReleaseHash: nil,
       pendingBoot: nil,
       updatedAt: now
     )

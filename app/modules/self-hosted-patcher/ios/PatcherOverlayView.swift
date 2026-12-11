@@ -134,7 +134,8 @@ public struct PatcherOverlayView: View {
     HStack(spacing: 12) {
       ZStack {
         Circle()
-          .fill(accentGradient.opacity(0.24))
+          .fill(accentGradient)
+          .opacity(0.24)
           .frame(width: 44, height: 44)
         Image(systemName: headerIconName)
           .font(.system(size: 19, weight: .semibold))

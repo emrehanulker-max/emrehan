@@ -280,13 +280,27 @@ public class AppDelegate: ExpoAppDelegate {
       expect(modelsSrc).toContain(field);
     }
 
-    // SwiftUI Glassmorphism Overlay contracts
+    // SwiftUI Glassmorphism Overlay contracts + iOS 15.1 availability regressions
     expect(overlaySrc).toContain(".ultraThinMaterial");
     expect(overlaySrc).toContain("✨ Güncelleme Tamamlandı!");
     expect(overlaySrc).toContain("MB/s");
     expect(overlaySrc).toContain("MB");
     expect(overlaySrc).toContain("gearshape");
     expect(overlaySrc).toContain("2_000_000_000");
+    expect(overlaySrc).toContain(".fill(accentGradient)");
+    expect(overlaySrc).not.toContain("accentGradient.opacity(");
+    expect(overlaySrc).not.toContain(".autocorrectionDisabled(");
+
+    // Fix Round 1 regressions: 416 isolated retry, anti-loop rollback hash, and manifest.version path safety
+    expect(patcherSrc).toContain("RangeTransferAttempt");
+    expect(patcherSrc).toContain("session === self.session");
+    expect(patcherSrc).toContain("callingSession === self.session");
+    expect(patcherSrc).toMatch(/lock\.unlock\(\)\s*(?:\r?\n\s*)?if let openError[\s\S]*completionHandler\(\.allow\)/);
+    expect(modelsSrc).toContain("rolledBackReleaseHash");
+    expect(patcherSrc).toContain("rolledBackReleaseHash");
+    expect(patcherSrc).toContain("isKnownBrokenRollback");
+    expect(modelsSrc).toContain("validateVersion");
+    expect(patcherSrc).toContain("UpdateManifest.validateVersion(");
 
     // Apple Vision OCR contracts
     expect(visionSrc).toContain('Name("AppleVisionOCR")');
