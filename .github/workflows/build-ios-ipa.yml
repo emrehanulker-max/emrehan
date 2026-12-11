@@ -42,10 +42,13 @@ jobs:
         env:
           CI: "1"
           KARTPILOT_DEFAULT_SERVER_URL: ${{ inputs.default_server_url || 'http://raspberrypi.local:8420' }}
-        run: npx expo prebuild --platform ios --clean
+        run: npx expo prebuild --platform ios --clean --no-install
 
       - name: Install CocoaPods dependencies
         working-directory: app/ios
+        env:
+          LANG: en_US.UTF-8
+          LC_ALL: en_US.UTF-8
         run: pod install
 
       - name: Archive unsigned Release iOS app
