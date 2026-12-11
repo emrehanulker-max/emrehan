@@ -292,7 +292,7 @@ BANK_PROFILES: dict[str, BankProfile] = {
 }
 
 _BANK_SUB_CUES: dict[str, tuple[str, ...]] = {
-    "denizbank": ("kalan asgari borc", "toplam limit"),
+    "denizbank": ("kalan asgari borc",),
     "ziraat": ("kalan asgari tutar", "guncel donem ici harcamalar", "vadesiz hesap bakiyesi"),
     "isbank": ("kalan asgari odeme tutari", "bekleyen provizyon", "taksitli borc toplami"),
     "garanti": ("bonus bakiye", "toplam bonus", "kullanilabilir nakit"),
@@ -309,7 +309,9 @@ def detect_bank_key(
         normalized_hint = None
 
     scores: dict[str, float] = {key: 0.0 for key in BANK_PROFILES}
+    brand_scores: dict[str, float] = {key: 0.0 for key in BANK_PROFILES}
     confidences: dict[str, list[float]] = {key: [] for key in BANK_PROFILES}
+    brand_confidences: dict[str, list[float]] = {key: [] for key in BANK_PROFILES}
 
     for block in blocks:
         norm = normalize_tr_text(block.text)
@@ -324,7 +326,9 @@ def detect_bank_key(
                 kw_spaceless = normalize_tr_spaceless(kw)
                 if kw_norm in norm or (kw_spaceless and kw_spaceless in spaceless):
                     scores[bank_key] += 3.0
+                    brand_scores[bank_key] += 3.0
                     confidences[bank_key].append(block.confidence)
+                    brand_confidences[bank_key].append(block.confidence)
                     matched_brand = True
             if not matched_brand:
                 for cue in _BANK_SUB_CUES.get(bank_key, ()):
@@ -341,10 +345,18 @@ def detect_bank_key(
             return normalized_hint, 0.75
         return None, 0.0
 
-    # When hint matches or ties, favor hint cleanly
-    if normalized_hint is not None and scores[normalized_hint] >= best_score * 0.5:
-        best_key = normalized_hint
-        best_score = max(scores[best_key], 3.0)
+    # Only override an explicit hint when a different bank has a high-confidence brand match
+    if normalized_hint is not None:
+        best_brand_confs = brand_confidences[best_key]
+        best_brand_avg = (
+            sum(best_brand_confs) / len(best_brand_confs) if best_brand_confs else 0.0
+        )
+        high_conf_brand_override = (
+            brand_scores[best_key] >= 3.0 and best_brand_avg >= 0.70
+        )
+        if scores[normalized_hint] >= best_score * 0.5 or not high_conf_brand_override:
+            best_key = normalized_hint
+            best_score = max(scores[best_key], 3.0)
 
     confs = confidences[best_key]
     avg_conf = sum(confs) / len(confs) if confs else 0.85

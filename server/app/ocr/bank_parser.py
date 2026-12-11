@@ -399,10 +399,33 @@ def _has_intervening_label(
                     return True
         else:
             lbl_bottom = lb[1] + lb[3]
-            if lbl_bottom <= ob[1] < vb[1]:
+            cy_l = lb[1] + lb[3] * 0.5
+            cy_o = ob[1] + ob[3] * 0.5
+            cy_v = vb[1] + vb[3] * 0.5
+            if lbl_bottom - 0.004 <= ob[1] and cy_o < cy_v:
                 overlap_x = min(lb[0] + lb[2], ob[0] + ob[2]) - max(lb[0], ob[0])
                 if overlap_x > -0.04:
                     return True
+            # Treat any legitimate label sharing the candidate's horizontal row as intervening
+            if cy_o > cy_l and _same_horizontal_row(ob, vb)[0]:
+                return True
+    return False
+
+
+def _is_numeric_or_date_block(text: str, ref_year: int | None = None) -> bool:
+    if parse_tr_date(text, ref_year=ref_year) is not None:
+        return True
+    parsed_amt = parse_try_kurus(text)
+    return parsed_amt.kurus is not None or parsed_amt.ambiguous
+
+
+def _has_inline_numeric_or_date(text: str, ref_year: int | None = None) -> bool:
+    if parse_tr_date(text, ref_year=ref_year) is not None:
+        return True
+    for token in re.findall(r"[+-]?\d[\d.,]*(?:\s*(?:₺|TL|TRY|tl|t))?", text):
+        parsed = parse_try_kurus(token)
+        if parsed.kurus is not None or parsed.ambiguous:
+            return True
     return False
 
 
@@ -434,15 +457,20 @@ def _find_forbidden_owned_indices(
     image_blocks: list[OcrTextBlock],
     forbidden_block_indices: set[int],
     label_indices: set[int],
+    ref_year: int | None = None,
 ) -> set[int]:
     """Identify value blocks belonging to forbidden neighbor labels (e.g. Vadesiz balance)."""
     owned = set(forbidden_block_indices)
     for f_idx in forbidden_block_indices:
+        if _has_inline_numeric_or_date(image_blocks[f_idx].text, ref_year=ref_year):
+            continue
         fb = image_blocks[f_idx].bbox
         best_idx: int | None = None
         best_rank: tuple[int, float, float] | None = None
         for v_idx, v_block in enumerate(image_blocks):
             if v_idx in forbidden_block_indices or v_idx in label_indices:
+                continue
+            if not _is_numeric_or_date_block(v_block.text, ref_year=ref_year):
                 continue
             ok_row, gap, dy = _same_horizontal_row(fb, v_block.bbox)
             if ok_row and not _has_intervening_label(
@@ -489,7 +517,7 @@ def _extract_image_fields(
 
     all_label_indices = set(matched_labels.keys())
     blocked_indices = _find_forbidden_owned_indices(
-        image_blocks, forbidden_indices, all_label_indices
+        image_blocks, forbidden_indices, all_label_indices, ref_year=ref_year
     )
 
     extracted: dict[str, ExtractedField] = {}

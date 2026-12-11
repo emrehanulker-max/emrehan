@@ -724,3 +724,95 @@ def test_inline_vertical_layouts_and_validation_invariants(
             files=[("images", ("ok.png", valid_png, "image/png"))],
         )
         assert r_bad_json.status_code == 400
+
+
+def test_headerless_summary_with_hint_bank_not_misidentified_as_denizbank() -> None:
+    headerless_summary = [
+        OcrTextBlock("Toplam Limit", (0.05, 0.20, 0.30, 0.03), 0.99),
+        OcrTextBlock("100.000,00 TL", (0.65, 0.20, 0.28, 0.03), 0.99),
+        OcrTextBlock("Kullanılabilir Limit", (0.05, 0.28, 0.35, 0.03), 0.99),
+        OcrTextBlock("62.500,00 TL", (0.65, 0.28, 0.28, 0.03), 0.99),
+    ]
+
+    # Without hint, generic labels must not invent DenizBank
+    detected_none, conf_none = detect_bank_key(headerless_summary, hint_bank=None)
+    assert detected_none is None
+    assert conf_none == 0.0
+
+    # With explicit hint_bank (e.g. from card_id), headerless summary preserves hint & its forbidden shield
+    for expected_bank in ("garanti", "ziraat", "isbank"):
+        detected_key, conf = detect_bank_key(headerless_summary, hint_bank=expected_bank)
+        assert detected_key == expected_bank
+        assert conf >= 0.75
+
+        parsed = parse_bank_blocks(headerless_summary, hint_bank=expected_bank)
+        assert parsed.bank_key == expected_bank
+        assert parsed.fields["total_limit_kurus"].value == 10000000
+        assert parsed.fields["available_limit_kurus"].value == 6250000
+
+    # A weak non-brand sub-cue alone must not override an explicit hint_bank
+    subcue_only = [
+        OcrTextBlock("Kalan Asgari Borç", (0.05, 0.20, 0.32, 0.03), 0.98),
+        OcrTextBlock("1.000,00 TL", (0.65, 0.20, 0.28, 0.03), 0.98),
+    ]
+    detected_with_subcue, _ = detect_bank_key(subcue_only, hint_bank="garanti")
+    assert detected_with_subcue == "garanti"
+
+    # A high-confidence explicit brand header still overrides a stale hint
+    strong_brand_blocks = [
+        OcrTextBlock("Garanti BBVA Mobil", (0.05, 0.04, 0.45, 0.04), 0.98),
+        *headerless_summary,
+    ]
+    override_key, _ = detect_bank_key(strong_brand_blocks, hint_bank="ziraat")
+    assert override_key == "garanti"
+
+
+def test_inline_forbidden_block_does_not_hijack_next_row_values() -> None:
+    # Wide inline forbidden block above a standard left-label / right-value row at y=0.20
+    ziraat_inline_trap = [
+        OcrTextBlock("Ziraat Mobil", (0.05, 0.04, 0.35, 0.04), 0.99),
+        OcrTextBlock("Vadesiz Hesap Bakiyesi: 48.200,00 TL", (0.05, 0.14, 0.88, 0.03), 0.99),
+        OcrTextBlock("Dönem Borcu", (0.05, 0.20, 0.30, 0.03), 0.99),
+        OcrTextBlock("12.450,75 TL", (0.65, 0.20, 0.28, 0.03), 0.99),
+        OcrTextBlock("Asgari Ödeme Tutarı", (0.05, 0.28, 0.38, 0.03), 0.99),
+        OcrTextBlock("4.980,30 TL", (0.68, 0.28, 0.25, 0.03), 0.99),
+    ]
+    parsed_ziraat = parse_bank_blocks(ziraat_inline_trap)
+    assert parsed_ziraat.bank_key == "ziraat"
+    assert parsed_ziraat.fields["statement_debt_kurus"].value == 1245075
+    assert parsed_ziraat.fields["min_payment_kurus"].value == 498030
+
+    # Label-less forbidden header above next row's right-aligned value + inline Bonus block
+    garanti_trap = [
+        OcrTextBlock("Garanti BBVA", (0.05, 0.04, 0.35, 0.04), 0.99),
+        OcrTextBlock("Bonus: 120,00 TL", (0.05, 0.14, 0.88, 0.03), 0.99),
+        OcrTextBlock("Ekstre Borcu", (0.05, 0.20, 0.30, 0.03), 0.99),
+        OcrTextBlock("18.500,00 TL", (0.65, 0.20, 0.28, 0.03), 0.99),
+    ]
+    parsed_garanti = parse_bank_blocks(garanti_trap)
+    assert parsed_garanti.bank_key == "garanti"
+    assert parsed_garanti.fields["statement_debt_kurus"].value == 1850000
+
+    # Label-less forbidden header directly above next row's value block (same y as next row's label)
+    labelless_above_value = [
+        OcrTextBlock("Ziraat Mobil", (0.05, 0.04, 0.35, 0.04), 0.99),
+        OcrTextBlock("Vadesiz", (0.62, 0.14, 0.25, 0.03), 0.99),
+        OcrTextBlock("Dönem Borcu", (0.05, 0.20, 0.30, 0.03), 0.99),
+        OcrTextBlock("12.450,75 TL", (0.65, 0.20, 0.28, 0.03), 0.99),
+        OcrTextBlock("Asgari Ödeme Tutarı", (0.05, 0.42, 0.38, 0.03), 0.99),
+        OcrTextBlock("4.980,30 TL", (0.68, 0.42, 0.25, 0.03), 0.99),
+    ]
+    parsed_labelless = parse_bank_blocks(labelless_above_value)
+    assert parsed_labelless.fields["statement_debt_kurus"].value == 1245075
+    assert parsed_labelless.fields["min_payment_kurus"].value == 498030
+
+    # Decorative non-numeric text on forbidden row must not prevent forbidden label from claiming its value below
+    decorative_forbidden_row = [
+        OcrTextBlock("Ziraat Mobil", (0.05, 0.04, 0.35, 0.04), 0.99),
+        OcrTextBlock("Bankkart Lira", (0.55, 0.30, 0.22, 0.03), 0.99),
+        OcrTextBlock("Hesap Özeti", (0.82, 0.30, 0.15, 0.03), 0.99),
+        OcrTextBlock("Dönem Borcu", (0.05, 0.34, 0.30, 0.03), 0.99),
+        OcrTextBlock("320,50 TL", (0.55, 0.34, 0.22, 0.03), 0.99),
+    ]
+    parsed_decorative = parse_bank_blocks(decorative_forbidden_row)
+    assert "statement_debt_kurus" not in parsed_decorative.fields
