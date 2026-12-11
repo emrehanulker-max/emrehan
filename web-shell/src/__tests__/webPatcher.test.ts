@@ -951,4 +951,188 @@ describe("Task 8 Web/PWA Shell & Live Patcher", () => {
     });
     expect(fallbackStore.backend).toBe("indexeddb");
   });
+
+  it("test_setup_save_with_invalid_401_token_keeps_setup_form_visible_with_error", async () => {
+    const store = await createPersistentStore({
+      isSecureContext: false,
+      dbName: `kartpilot-test-401-setup-${Date.now()}-${Math.random()}`,
+    });
+
+    const jsBytes = utf8ToBytes("export const ok = true;");
+    const manifest = makeWebManifest("1.0.5", 6, [
+      {
+        path: "assets/index.web-test.js",
+        bytes: jsBytes,
+        mimeType: "application/javascript",
+      },
+    ]);
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      const token = getHeaderCaseInsensitive(init?.headers, "X-Auth-Token");
+      if (url.pathname === "/updates/manifest.json") {
+        if (token !== "valid-secret") {
+          return new Response(JSON.stringify({ detail: "Unauthorized" }), {
+            status: 401,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify(manifest), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === manifest.platforms.web!.files[0].url) {
+        return new Response(jsBytes, {
+          status: 200,
+          headers: { "Content-Length": String(jsBytes.byteLength) },
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+
+    const overlayRoot = document.createElement("div");
+    const appRoot = document.createElement("div");
+    document.body.append(overlayRoot, appRoot);
+    const overlay = new PatcherOverlayController(overlayRoot);
+    const onHotSwap = vi.fn();
+
+    const engine = new WebPatcherEngine({
+      serverUrl: "http://192.168.1.44:8420",
+      authToken: "",
+      store,
+      overlay,
+      appContainer: appRoot,
+      completionHoldMs: 0,
+      fadeOutDurationMs: 0,
+      fetchImpl,
+      webSocketFactory: (url) => new MockWebSocket(url),
+      onHotSwap,
+    });
+
+    await engine.bootAndStart();
+    expect(overlay.isVisible()).toBe(true);
+    expect(overlay.isSetupOpen()).toBe(true);
+
+    const urlInput = overlayRoot.querySelector('input[type="url"]') as HTMLInputElement;
+    const tokenInput = overlayRoot.querySelector('input[type="password"]') as HTMLInputElement;
+    const saveBtn = Array.from(overlayRoot.querySelectorAll("button")).find(
+      (btn) => btn.textContent === "Kaydet ve Bağlan",
+    ) as HTMLButtonElement;
+
+    urlInput.value = "http://192.168.1.44:8420";
+    tokenInput.value = "wrong-token";
+    saveBtn.click();
+
+    await vi.waitFor(() => {
+      expect(overlayRoot.textContent).toContain("HTTP 401");
+    });
+
+    // Setup section must stay open and usable (not trapped on a blank card)
+    const setupSection = overlayRoot.querySelector(".kp-setup-section") as HTMLDivElement;
+    expect(overlay.isVisible()).toBe(true);
+    expect(overlay.isSetupOpen()).toBe(true);
+    expect(setupSection.classList.contains("kp-is-visible")).toBe(true);
+    expect(urlInput.value).toBe("http://192.168.1.44:8420");
+    expect(tokenInput.value).toBe("wrong-token");
+    expect(saveBtn.disabled).toBe(false);
+    expect(onHotSwap).not.toHaveBeenCalled();
+
+    // Correcting the token and re-saving must succeed and hot-swap cleanly
+    tokenInput.value = "valid-secret";
+    saveBtn.click();
+
+    await vi.waitFor(() => {
+      expect(onHotSwap).toHaveBeenCalledTimes(1);
+    });
+    expect(overlay.isSetupOpen()).toBe(false);
+    expect(setupSection.classList.contains("kp-is-visible")).toBe(false);
+
+    engine.stop();
+  });
+
+  it("test_first_boot_404_transitions_from_checking_to_error_with_actions", async () => {
+    const store = await createPersistentStore({
+      isSecureContext: false,
+      dbName: `kartpilot-test-404-boot-${Date.now()}-${Math.random()}`,
+    });
+
+    const fetchImpl = vi.fn(async () => {
+      return new Response(JSON.stringify({ detail: "No release published yet" }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    const overlayRoot = document.createElement("div");
+    const appRoot = document.createElement("div");
+    document.body.append(overlayRoot, appRoot);
+    const overlay = new PatcherOverlayController(overlayRoot);
+
+    const engine = new WebPatcherEngine({
+      serverUrl: "http://192.168.1.44:8420",
+      authToken: "valid-secret",
+      store,
+      overlay,
+      appContainer: appRoot,
+      fetchImpl,
+      webSocketFactory: (url) => new MockWebSocket(url),
+    });
+
+    await engine.bootAndStart();
+
+    expect(overlay.isVisible()).toBe(true);
+    expect(overlayRoot.textContent).toContain("Henüz yayınlanmış web paketi yok");
+    const errorBox = overlayRoot.querySelector(".kp-error-box") as HTMLDivElement;
+    expect(errorBox.classList.contains("kp-is-visible")).toBe(true);
+    expect(errorBox.textContent).toContain("Tekrar Dene");
+    expect(errorBox.textContent).toContain("Pi 4 Ayarları");
+    expect(errorBox.textContent).toContain("Kapat");
+
+    engine.stop();
+  });
+
+  it("test_error_settings_button_preserves_configured_lan_url_and_token", async () => {
+    const store = await createPersistentStore({
+      isSecureContext: false,
+      dbName: `kartpilot-test-err-settings-${Date.now()}-${Math.random()}`,
+    });
+
+    const fetchImpl = vi.fn(async () => {
+      throw new TypeError("Failed to fetch");
+    });
+
+    const overlayRoot = document.createElement("div");
+    const appRoot = document.createElement("div");
+    document.body.append(overlayRoot, appRoot);
+    const overlay = new PatcherOverlayController(overlayRoot);
+
+    const engine = new WebPatcherEngine({
+      serverUrl: "http://192.168.1.44:8420",
+      authToken: "bootstrapped-lan-token",
+      store,
+      overlay,
+      appContainer: appRoot,
+      fetchImpl,
+      webSocketFactory: (url) => new MockWebSocket(url),
+    });
+
+    await engine.bootAndStart();
+
+    const errorBox = overlayRoot.querySelector(".kp-error-box") as HTMLDivElement;
+    expect(errorBox.classList.contains("kp-is-visible")).toBe(true);
+
+    const settingsBtn = Array.from(errorBox.querySelectorAll("button")).find(
+      (btn) => btn.textContent === "Pi 4 Ayarları",
+    ) as HTMLButtonElement;
+    settingsBtn.click();
+
+    expect(overlay.isSetupOpen()).toBe(true);
+    const urlInput = overlayRoot.querySelector('input[type="url"]') as HTMLInputElement;
+    const tokenInput = overlayRoot.querySelector('input[type="password"]') as HTMLInputElement;
+    expect(urlInput.value).toBe("http://192.168.1.44:8420");
+    expect(tokenInput.value).toBe("bootstrapped-lan-token");
+
+    engine.stop();
+  });
 });

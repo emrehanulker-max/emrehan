@@ -607,6 +607,7 @@ export class WebPatcherEngine {
       onRetry: () => {
         void this.checkNow("manual", true);
       },
+      onGetConfig: () => this.getConfig(),
       onSaveConfig: async (nextUrl, nextToken) => {
         await this.updateConfig(nextUrl, nextToken);
         await this.checkNow("manual", true);
@@ -1100,11 +1101,11 @@ export class WebPatcherEngine {
     }
 
     if (response.status === 404) {
-      if (!this.activeManifest && force) {
+      if (!this.activeManifest || force) {
         this.overlay.render({
           phase: "error",
-          version: null,
-          buildNumber: null,
+          version: this.activeManifest?.version ?? null,
+          buildNumber: this.activeManifest?.buildNumber ?? null,
           currentFile: null,
           filesCompleted: 0,
           totalFiles: 0,
@@ -1135,6 +1136,7 @@ export class WebPatcherEngine {
         this.overlay.showSetupModal(
           this.getConfig(),
           "Erişim anahtarı (App Token) geçersiz veya eksik (HTTP 401).",
+          true,
         );
       }
       return {

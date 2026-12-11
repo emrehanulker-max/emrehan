@@ -32,6 +32,7 @@ export interface PatcherUiSnapshot {
 export interface PatcherOverlayCallbacks {
   onRetry?: () => void;
   onDismiss?: () => void;
+  onGetConfig?: () => ShellConfig;
   onSaveConfig?: (serverUrl: string, authToken: string) => Promise<void> | void;
   onTestConnection?: (
     serverUrl: string,
@@ -103,6 +104,7 @@ export class PatcherOverlayController {
 
   private visible = false;
   private setupOpen = false;
+  private renderEpoch = 0;
   private lastSnapshot: PatcherUiSnapshot | null = null;
 
   constructor(root: HTMLElement, callbacks: PatcherOverlayCallbacks = {}) {
@@ -316,10 +318,11 @@ export class PatcherOverlayController {
     );
 
     this.openSettingsBtn.addEventListener("click", () => {
-      this.showSetupModal({
+      const currentConfig = this.callbacks.onGetConfig?.() ?? {
         serverUrl: this.urlInput.value || "http://localhost:8420",
         authToken: this.tokenInput.value || "",
-      });
+      };
+      this.showSetupModal(currentConfig);
     });
 
     this.card.append(
@@ -347,6 +350,7 @@ export class PatcherOverlayController {
   }
 
   render(snapshot: PatcherUiSnapshot): void {
+    this.renderEpoch += 1;
     this.lastSnapshot = snapshot;
     this.setupOpen = snapshot.phase === "setup";
 
@@ -405,11 +409,13 @@ export class PatcherOverlayController {
     this.setupSection.classList.toggle("kp-is-visible", isSetup);
   }
 
-  showSetupModal(config: ShellConfig, reason?: string): void {
+  showSetupModal(config: ShellConfig, reason?: string, isError = false): void {
     this.setupOpen = true;
     this.urlInput.value = config.serverUrl;
     this.tokenInput.value = config.authToken;
-    this.setupFeedbackEl.className = "kp-setup-feedback";
+    this.setupFeedbackEl.className = isError
+      ? "kp-setup-feedback kp-err"
+      : "kp-setup-feedback";
     this.setupFeedbackEl.textContent =
       reason ??
       "Kendi Raspberry Pi 4 sunucunuzun adresini ve App Token değerini girin.";
@@ -449,8 +455,10 @@ export class PatcherOverlayController {
   }
 
   hide(): void {
+    this.renderEpoch += 1;
     this.visible = false;
     this.setupOpen = false;
+    this.setupSection.classList.remove("kp-is-visible");
     this.backdrop.classList.remove("kp-is-fading-out");
     this.backdrop.classList.add("kp-is-hidden");
   }
@@ -483,14 +491,20 @@ export class PatcherOverlayController {
         "Sunucu adresi http:// veya https:// ile başlamalıdır.";
       return;
     }
+    const epochBefore = this.renderEpoch;
+    this.saveConfigBtn.disabled = true;
     try {
       await this.callbacks.onSaveConfig?.(serverUrl, authToken);
-      this.setupSection.classList.remove("kp-is-visible");
-      this.setupOpen = false;
+      if (this.renderEpoch === epochBefore || this.lastSnapshot?.phase !== "setup") {
+        this.setupSection.classList.remove("kp-is-visible");
+        this.setupOpen = false;
+      }
     } catch (err) {
       this.setupFeedbackEl.className = "kp-setup-feedback kp-err";
       this.setupFeedbackEl.textContent =
         err instanceof Error ? err.message : "Ayarlar kaydedilemedi.";
+    } finally {
+      this.saveConfigBtn.disabled = false;
     }
   }
 }
