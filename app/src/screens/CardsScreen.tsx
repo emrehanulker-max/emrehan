@@ -20,7 +20,8 @@ import type {
   Payment,
   Statement,
 } from "../domain/types";
-import type { KartPilotApiClient } from "../services/apiClient";
+import { isNetworkLikeError, type KartPilotApiClient } from "../services/apiClient";
+import { executeWithConnectivityProbe } from "../services/connectivity";
 import type { OfflineSnapshot, OfflineSyncStore } from "../services/offlineStore";
 import {
   BANK_CARD_PALETTES,
@@ -38,10 +39,10 @@ export interface CardsScreenProps {
   cards: readonly Card[];
   statements: readonly Statement[];
   payments: readonly Payment[];
-  isOnline: boolean;
   apiClient: KartPilotApiClient;
   offlineStore: OfflineSyncStore;
   onRefresh: () => Promise<void>;
+  onConnectivityChange: (online: boolean) => void;
   onUpsertLocalSnapshot: (
     updater: (prev: OfflineSnapshot) => OfflineSnapshot,
   ) => Promise<void>;
@@ -116,10 +117,10 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
   cards,
   statements,
   payments,
-  isOnline,
   apiClient,
   offlineStore,
   onRefresh,
+  onConnectivityChange,
   onUpsertLocalSnapshot,
   onNavigateToScanCard,
   onNavigateTab,
@@ -250,65 +251,66 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
           is_active: form.isActive,
         };
 
-        if (isOnline) {
-          try {
-            await apiClient.updateCard(form.editingCardId, patch);
+        const savedOnline = await executeWithConnectivityProbe({
+          serverUrl: apiClient.serverUrl,
+          onConnectivityChange,
+          runOnline: async () => {
+            await apiClient.updateCard(form.editingCardId!, patch);
             await onRefresh();
-            setFeedbackBanner(`${alias} kartı güncellendi.`);
-            triggerHaptic("success");
-            setModalVisible(false);
-            return;
-          } catch (err) {
-            if (!(err instanceof Error && "isNetworkError" in err && (err as { isNetworkError?: boolean }).isNetworkError)) {
-              throw err;
-            }
-          }
-        }
-
-        const fullUpsert: CardCreateInput = {
-          id: form.editingCardId,
-          bank_key: form.bankKey,
-          bank_name: profile.displayName,
-          card_alias: alias,
-          last4: last4Clean || null,
-          card_color: palette.startColor,
-          total_limit_kurus: totalKurus,
-          available_limit_kurus: availKurus,
-          statement_day: stmtDay,
-          due_day_offset: dueOffset,
-          custom_min_ratio: customMinRatio,
-          monthly_interest_rate: monthlyInterestRate,
-          is_active: form.isActive,
-        };
-        await offlineStore.enqueueMutation(
-          "upsert_card",
-          fullUpsert as unknown as Record<string, unknown>,
+            return true;
+          },
+          runOfflineFallback: async () => {
+            const fullUpsert: CardCreateInput = {
+              id: form.editingCardId,
+              bank_key: form.bankKey,
+              bank_name: profile.displayName,
+              card_alias: alias,
+              last4: last4Clean || null,
+              card_color: palette.startColor,
+              total_limit_kurus: totalKurus,
+              available_limit_kurus: availKurus,
+              statement_day: stmtDay,
+              due_day_offset: dueOffset,
+              custom_min_ratio: customMinRatio,
+              monthly_interest_rate: monthlyInterestRate,
+              is_active: form.isActive,
+            };
+            await offlineStore.enqueueMutation(
+              "upsert_card",
+              fullUpsert as unknown as Record<string, unknown>,
+            );
+            const nowIso = new Date().toISOString();
+            await onUpsertLocalSnapshot((prev) => ({
+              ...prev,
+              cards: prev.cards.map((c): Card =>
+                c.id === form.editingCardId
+                  ? {
+                      ...c,
+                      bank_key: form.bankKey,
+                      bank_name: profile.displayName,
+                      card_alias: alias,
+                      last4: last4Clean || null,
+                      card_color: palette.startColor,
+                      total_limit_kurus: totalKurus,
+                      available_limit_kurus: availKurus,
+                      statement_day: stmtDay,
+                      due_day_offset: dueOffset,
+                      custom_min_ratio: customMinRatio,
+                      monthly_interest_rate: monthlyInterestRate,
+                      is_active: form.isActive,
+                      updated_at: nowIso,
+                    }
+                  : c,
+              ),
+            }));
+            return false;
+          },
+        });
+        setFeedbackBanner(
+          savedOnline
+            ? `${alias} kartı güncellendi.`
+            : `${alias} çevrimdışı kuyruğa eklendi (bağlantı dönünce senkronize edilir).`,
         );
-        const nowIso = new Date().toISOString();
-        await onUpsertLocalSnapshot((prev) => ({
-          ...prev,
-          cards: prev.cards.map((c): Card =>
-            c.id === form.editingCardId
-              ? {
-                  ...c,
-                  bank_key: form.bankKey,
-                  bank_name: profile.displayName,
-                  card_alias: alias,
-                  last4: last4Clean || null,
-                  card_color: palette.startColor,
-                  total_limit_kurus: totalKurus,
-                  available_limit_kurus: availKurus,
-                  statement_day: stmtDay,
-                  due_day_offset: dueOffset,
-                  custom_min_ratio: customMinRatio,
-                  monthly_interest_rate: monthlyInterestRate,
-                  is_active: form.isActive,
-                  updated_at: nowIso,
-                }
-              : c,
-          ),
-        }));
-        setFeedbackBanner(`${alias} çevrimdışı kuyruğa eklendi (bağlantı dönünce senkronize edilir).`);
       } else {
         const cardId = generateClientUuid();
         const createInput: CardCreateInput = {
@@ -327,48 +329,49 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
           is_active: form.isActive,
         };
 
-        if (isOnline) {
-          try {
+        const savedOnline = await executeWithConnectivityProbe({
+          serverUrl: apiClient.serverUrl,
+          onConnectivityChange,
+          runOnline: async () => {
             await apiClient.createCard(createInput);
             await onRefresh();
-            setFeedbackBanner(`${alias} kartı eklendi.`);
-            triggerHaptic("success");
-            setModalVisible(false);
-            return;
-          } catch (err) {
-            if (!(err instanceof Error && "isNetworkError" in err && (err as { isNetworkError?: boolean }).isNetworkError)) {
-              throw err;
-            }
-          }
-        }
-
-        await offlineStore.enqueueMutation(
-          "upsert_card",
-          createInput as unknown as Record<string, unknown>,
+            return true;
+          },
+          runOfflineFallback: async () => {
+            await offlineStore.enqueueMutation(
+              "upsert_card",
+              createInput as unknown as Record<string, unknown>,
+            );
+            const nowIso = new Date().toISOString();
+            const optimisticCard: Card = {
+              id: cardId,
+              bank_key: form.bankKey,
+              bank_name: profile.displayName,
+              card_alias: alias,
+              last4: last4Clean || null,
+              card_color: palette.startColor,
+              total_limit_kurus: totalKurus,
+              available_limit_kurus: availKurus,
+              statement_day: stmtDay,
+              due_day_offset: dueOffset,
+              custom_min_ratio: customMinRatio,
+              monthly_interest_rate: monthlyInterestRate,
+              is_active: form.isActive,
+              created_at: nowIso,
+              updated_at: nowIso,
+            };
+            await onUpsertLocalSnapshot((prev) => ({
+              ...prev,
+              cards: [...prev.cards, optimisticCard],
+            }));
+            return false;
+          },
+        });
+        setFeedbackBanner(
+          savedOnline
+            ? `${alias} kartı eklendi.`
+            : `${alias} çevrimdışı eklendi ve senkronizasyon kuyruğuna alındı.`,
         );
-        const nowIso = new Date().toISOString();
-        const optimisticCard: Card = {
-          id: cardId,
-          bank_key: form.bankKey,
-          bank_name: profile.displayName,
-          card_alias: alias,
-          last4: last4Clean || null,
-          card_color: palette.startColor,
-          total_limit_kurus: totalKurus,
-          available_limit_kurus: availKurus,
-          statement_day: stmtDay,
-          due_day_offset: dueOffset,
-          custom_min_ratio: customMinRatio,
-          monthly_interest_rate: monthlyInterestRate,
-          is_active: form.isActive,
-          created_at: nowIso,
-          updated_at: nowIso,
-        };
-        await onUpsertLocalSnapshot((prev) => ({
-          ...prev,
-          cards: [...prev.cards, optimisticCard],
-        }));
-        setFeedbackBanner(`${alias} çevrimdışı eklendi ve senkronizasyon kuyruğuna alındı.`);
       }
 
       triggerHaptic("success");
@@ -387,20 +390,27 @@ export const CardsScreen: React.FC<CardsScreenProps> = ({
       triggerHaptic("warning");
       return;
     }
-    if (!isOnline) {
-      setFormError("Kalıcı kart silme için Pi 4 bağlantısı gereklidir; dilerseniz kartı Pasif yapabilirsiniz.");
-      return;
-    }
 
     setSaving(true);
+    setFormError(null);
     try {
       await apiClient.deleteCard(cardId);
+      onConnectivityChange(true);
       await onRefresh();
       setModalVisible(false);
       setFeedbackBanner("Kart silindi.");
       triggerHaptic("success");
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : "Kart silinemedi.");
+      if (isNetworkLikeError(err)) {
+        onConnectivityChange(false);
+        setFormError(
+          "Pi 4 sunucusuna şu an ulaşılamıyor; kalıcı kart silme için sunucu bağlantısı gereklidir. Dilerseniz kartı Pasif yapabilirsiniz.",
+        );
+      } else {
+        onConnectivityChange(true);
+        setFormError(err instanceof Error ? err.message : "Kart silinemedi.");
+      }
+      triggerHaptic("error");
     } finally {
       setSaving(false);
     }

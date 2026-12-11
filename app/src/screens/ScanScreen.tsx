@@ -11,7 +11,10 @@ import {
 } from "react-native";
 import { CropProofCard } from "../components/CropProofCard";
 import { BANK_PROFILES, CANONICAL_FIELD_KEYS } from "../domain/bankProfiles";
-import { formatTryKurus } from "../domain/financeEngine";
+import {
+  buildOptimisticStatementReconciliation,
+  formatTryKurus,
+} from "../domain/financeEngine";
 import { parseBankBlocks } from "../domain/ocrParser";
 import type {
   BankKey,
@@ -29,10 +32,10 @@ import type {
 } from "../domain/types";
 import { validateExtraction } from "../domain/validator";
 import {
-  ApiError,
   type KartPilotApiClient,
   type ScreenshotUploadItem,
 } from "../services/apiClient";
+import { executeWithConnectivityProbe } from "../services/connectivity";
 import type { OfflineSnapshot, OfflineSyncStore } from "../services/offlineStore";
 import { PatcherBridge } from "../shell/PatcherBridge";
 import {
@@ -50,11 +53,11 @@ export interface ScanScreenProps {
   cards: readonly Card[];
   statements: readonly Statement[];
   financeRules: FinanceRules;
-  isOnline: boolean;
   preselectedCardId: string | null;
   apiClient: KartPilotApiClient;
   offlineStore: OfflineSyncStore;
   onRefresh: () => Promise<void>;
+  onConnectivityChange: (online: boolean) => void;
   onUpsertLocalSnapshot: (
     updater: (prev: OfflineSnapshot) => OfflineSnapshot,
   ) => Promise<void>;
@@ -169,11 +172,11 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
   cards,
   statements,
   financeRules,
-  isOnline,
   preselectedCardId,
   apiClient,
   offlineStore,
   onRefresh,
+  onConnectivityChange,
   onUpsertLocalSnapshot,
   onNavigateTab,
 }) => {
@@ -205,6 +208,7 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
     useState<ReconcileMode>("sync_remaining");
   const [saving, setSaving] = useState(false);
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
+  const [savedOnline, setSavedOnline] = useState<boolean>(true);
 
   useEffect(() => {
     if (preselectedCardId) {
@@ -216,6 +220,19 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
     () => cards.find((c) => c.id === selectedCardId) ?? null,
     [cards, selectedCardId],
   );
+
+  const effectiveReconciliationHint = useMemo(() => {
+    if (!analysis) return null;
+    if (analysis.reconciliation_hint) {
+      return analysis.reconciliation_hint;
+    }
+    const stmtDate = editedFields.statement_date.trim() || null;
+    return buildLocalReconciliationHint(
+      statements,
+      selectedCard?.id ?? null,
+      stmtDate,
+    );
+  }, [analysis, editedFields.statement_date, selectedCard?.id, statements]);
 
   // Web clipboard paste support for effortless desktop screenshot scanning
   useEffect(() => {
@@ -415,8 +432,13 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
         }
       }
 
-      if (isOnline) {
-        try {
+      const outcome = await executeWithConnectivityProbe<
+        | { mode: "online"; result: OcrAnalysisResponse }
+        | { mode: "offline"; result: OcrAnalysisResponse | null }
+      >({
+        serverUrl: apiClient.serverUrl,
+        onConnectivityChange,
+        runOnline: async () => {
           const uploadItems = await Promise.all(selectedImages.map(toUploadItem));
           const serverRes = await apiClient.analyzeScreenshots({
             images: uploadItems,
@@ -424,27 +446,35 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
             hint_bank: effectiveHint,
             ios_vision_blocks: visionBlocks.length > 0 ? visionBlocks : null,
           });
-          setAnalysis(serverRes);
-          populateEditableState(serverRes);
-          setIsOfflineSingleEngine(false);
-          triggerHaptic(
-            serverRes.validation_summary.zero_error_ready ? "success" : "warning",
-          );
-          return;
-        } catch (err) {
-          if (!(err instanceof ApiError && err.isNetworkError)) {
-            throw err;
+          return { mode: "online", result: serverRes };
+        },
+        runOfflineFallback: async () => {
+          if (visionBlocks.length === 0) {
+            return { mode: "offline", result: null };
           }
-        }
+          const offlineRes = await runOfflineAppleVisionAnalysis(
+            visionBlocks,
+            effectiveHint,
+          );
+          return { mode: "offline", result: offlineRes };
+        },
+      });
+
+      if (outcome.mode === "online") {
+        setAnalysis(outcome.result);
+        populateEditableState(outcome.result);
+        setIsOfflineSingleEngine(false);
+        triggerHaptic(
+          outcome.result.validation_summary.zero_error_ready
+            ? "success"
+            : "warning",
+        );
+        return;
       }
 
-      if (visionBlocks.length > 0) {
-        const offlineRes = await runOfflineAppleVisionAnalysis(
-          visionBlocks,
-          effectiveHint,
-        );
-        setAnalysis(offlineRes);
-        populateEditableState(offlineRes);
+      if (outcome.result !== null) {
+        setAnalysis(outcome.result);
+        populateEditableState(outcome.result);
         setIsOfflineSingleEngine(true);
         triggerHaptic("warning");
         return;
@@ -563,47 +593,45 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
           is_active: true,
         };
 
-        if (isOnline) {
-          try {
+        targetCardId = await executeWithConnectivityProbe({
+          serverUrl: apiClient.serverUrl,
+          onConnectivityChange,
+          runOnline: async () => {
             const created = await apiClient.createCard(cardInput);
-            targetCardId = created.id;
-          } catch (err) {
-            if (!(err instanceof ApiError && err.isNetworkError)) {
-              throw err;
-            }
-          }
-        }
-        if (!targetCardId) {
-          await offlineStore.enqueueMutation(
-            "upsert_card",
-            cardInput as unknown as Record<string, unknown>,
-          );
-          targetCardId = newCardId;
-          const nowIso = new Date().toISOString();
-          await onUpsertLocalSnapshot((prev) => ({
-            ...prev,
-            cards: [
-              ...prev.cards,
-              {
-                id: newCardId,
-                bank_key: effectiveBankKey,
-                bank_name: profile.displayName,
-                card_alias: cardInput.card_alias,
-                last4: null,
-                card_color: pal.startColor,
-                total_limit_kurus: cardInput.total_limit_kurus ?? 0,
-                available_limit_kurus: cardInput.available_limit_kurus ?? 0,
-                statement_day: cardInput.statement_day,
-                due_day_offset: 10,
-                custom_min_ratio: null,
-                monthly_interest_rate: null,
-                is_active: true,
-                created_at: nowIso,
-                updated_at: nowIso,
-              },
-            ],
-          }));
-        }
+            return created.id;
+          },
+          runOfflineFallback: async () => {
+            await offlineStore.enqueueMutation(
+              "upsert_card",
+              cardInput as unknown as Record<string, unknown>,
+            );
+            const nowIso = new Date().toISOString();
+            await onUpsertLocalSnapshot((prev) => ({
+              ...prev,
+              cards: [
+                ...prev.cards,
+                {
+                  id: newCardId,
+                  bank_key: effectiveBankKey,
+                  bank_name: profile.displayName,
+                  card_alias: cardInput.card_alias,
+                  last4: null,
+                  card_color: pal.startColor,
+                  total_limit_kurus: cardInput.total_limit_kurus ?? 0,
+                  available_limit_kurus: cardInput.available_limit_kurus ?? 0,
+                  statement_day: cardInput.statement_day,
+                  due_day_offset: 10,
+                  custom_min_ratio: null,
+                  monthly_interest_rate: null,
+                  is_active: true,
+                  created_at: nowIso,
+                  updated_at: nowIso,
+                },
+              ],
+            }));
+            return newCardId;
+          },
+        });
         setSelectedCardId(targetCardId);
       } else if (
         totalLimitKurus !== null &&
@@ -611,55 +639,51 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
         availLimitKurus <= totalLimitKurus &&
         selectedCard
       ) {
-        let updatedLimitOnline = false;
-        if (isOnline) {
-          try {
-            await apiClient.updateCard(targetCardId, {
+        await executeWithConnectivityProbe({
+          serverUrl: apiClient.serverUrl,
+          onConnectivityChange,
+          runOnline: async () => {
+            await apiClient.updateCard(targetCardId!, {
               total_limit_kurus: totalLimitKurus,
               available_limit_kurus: availLimitKurus,
             });
-            updatedLimitOnline = true;
-          } catch (err) {
-            if (!(err instanceof ApiError && err.isNetworkError)) {
-              throw err;
-            }
-          }
-        }
-        if (!updatedLimitOnline) {
-          const limitUpsert: CardCreateInput = {
-            id: selectedCard.id,
-            bank_key: selectedCard.bank_key,
-            bank_name: selectedCard.bank_name,
-            card_alias: selectedCard.card_alias,
-            last4: selectedCard.last4,
-            card_color: selectedCard.card_color,
-            total_limit_kurus: totalLimitKurus,
-            available_limit_kurus: availLimitKurus,
-            statement_day: selectedCard.statement_day,
-            due_day_offset: selectedCard.due_day_offset,
-            custom_min_ratio: selectedCard.custom_min_ratio,
-            monthly_interest_rate: selectedCard.monthly_interest_rate,
-            is_active: selectedCard.is_active,
-          };
-          await offlineStore.enqueueMutation(
-            "upsert_card",
-            limitUpsert as unknown as Record<string, unknown>,
-          );
-          const nowIso = new Date().toISOString();
-          await onUpsertLocalSnapshot((prev) => ({
-            ...prev,
-            cards: prev.cards.map((c) =>
-              c.id === selectedCard.id
-                ? {
-                    ...c,
-                    total_limit_kurus: totalLimitKurus,
-                    available_limit_kurus: availLimitKurus,
-                    updated_at: nowIso,
-                  }
-                : c,
-            ),
-          }));
-        }
+          },
+          runOfflineFallback: async () => {
+            const limitUpsert: CardCreateInput = {
+              id: selectedCard.id,
+              bank_key: selectedCard.bank_key,
+              bank_name: selectedCard.bank_name,
+              card_alias: selectedCard.card_alias,
+              last4: selectedCard.last4,
+              card_color: selectedCard.card_color,
+              total_limit_kurus: totalLimitKurus,
+              available_limit_kurus: availLimitKurus,
+              statement_day: selectedCard.statement_day,
+              due_day_offset: selectedCard.due_day_offset,
+              custom_min_ratio: selectedCard.custom_min_ratio,
+              monthly_interest_rate: selectedCard.monthly_interest_rate,
+              is_active: selectedCard.is_active,
+            };
+            await offlineStore.enqueueMutation(
+              "upsert_card",
+              limitUpsert as unknown as Record<string, unknown>,
+            );
+            const nowIso = new Date().toISOString();
+            await onUpsertLocalSnapshot((prev) => ({
+              ...prev,
+              cards: prev.cards.map((c) =>
+                c.id === selectedCard.id
+                  ? {
+                      ...c,
+                      total_limit_kurus: totalLimitKurus,
+                      available_limit_kurus: availLimitKurus,
+                      updated_at: nowIso,
+                    }
+                  : c,
+              ),
+            }));
+          },
+        });
       }
 
       const periodKey =
@@ -688,65 +712,72 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
         },
       };
 
-      if (isOnline) {
-        try {
+      const savedToPi = await executeWithConnectivityProbe({
+        serverUrl: apiClient.serverUrl,
+        onConnectivityChange,
+        runOnline: async () => {
           await apiClient.upsertStatement(upsertPayload);
           await onRefresh();
-          triggerHaptic("success");
-          setSaveFeedback(
-            `${profile.displayName} (${periodKey}) ekstresi doğrulandı ve Pi 4'e kaydedildi.`,
+          return true;
+        },
+        runOfflineFallback: async () => {
+          const existingStmt =
+            statements.find(
+              (s) =>
+                s.card_id === targetCardId &&
+                s.period_key === periodKey &&
+                s.currency === "TRY",
+            ) ?? null;
+          const fallbackId =
+            existingStmt?.id ??
+            effectiveReconciliationHint?.statement_id ??
+            createUuid();
+          const nowIso = new Date().toISOString();
+          const reconciledStmt = buildOptimisticStatementReconciliation({
+            existing: existingStmt,
+            input: { ...upsertPayload, id: fallbackId },
+            card: selectedCard ?? {
+              total_limit_kurus: totalLimitKurus ?? 0,
+              custom_min_ratio: null,
+            },
+            rules: financeRules,
+            fallbackId,
+            nowIso,
+          });
+
+          await offlineStore.enqueueMutation(
+            "upsert_statement",
+            { ...upsertPayload, id: reconciledStmt.id } as unknown as Record<
+              string,
+              unknown
+            >,
           );
-          return;
-        } catch (err) {
-          if (!(err instanceof ApiError && err.isNetworkError)) {
-            throw err;
-          }
-        }
-      }
 
-      const stmtId = createUuid();
-      await offlineStore.enqueueMutation(
-        "upsert_statement",
-        { id: stmtId, ...upsertPayload } as unknown as Record<string, unknown>,
-      );
+          await onUpsertLocalSnapshot((prev) => ({
+            ...prev,
+            statements: [
+              reconciledStmt,
+              ...prev.statements.filter(
+                (s) =>
+                  s.id !== reconciledStmt.id &&
+                  !(
+                    s.card_id === targetCardId &&
+                    s.period_key === periodKey &&
+                    s.currency === "TRY"
+                  ),
+              ),
+            ],
+          }));
+          return false;
+        },
+      });
 
-      const nowIso = new Date().toISOString();
-      const debt = statementDebtKurus ?? remainingDebtKurus ?? 0;
-      const remDebt = remainingDebtKurus ?? debt;
-      const minPay = minPayKurus ?? 0;
-      const remMin = remainingMinKurus ?? Math.min(remDebt, minPay);
-
-      await onUpsertLocalSnapshot((prev) => ({
-        ...prev,
-        statements: [
-          {
-            id: stmtId,
-            card_id: targetCardId!,
-            period_key: periodKey,
-            currency: "TRY",
-            statement_date: stmtDate,
-            due_date: dueDate,
-            statement_debt_kurus: debt,
-            remaining_statement_debt_kurus: remDebt,
-            min_payment_kurus: minPay,
-            remaining_min_payment_kurus: remMin,
-            unbilled_spending_kurus: unbilledKurus ?? 0,
-            paid_amount_kurus: Math.max(0, debt - remDebt),
-            status: remDebt <= 0 ? "paid" : remMin <= 0 && minPay > 0 ? "min_paid" : "unpaid",
-            verification_status: upsertPayload.verification_status ?? "verified",
-            ocr_audit_json: JSON.stringify(upsertPayload.ocr_audit_json),
-            created_at: nowIso,
-            updated_at: nowIso,
-          },
-          ...prev.statements.filter(
-            (s) => !(s.card_id === targetCardId && s.period_key === periodKey),
-          ),
-        ],
-      }));
-
+      setSavedOnline(savedToPi);
       triggerHaptic("success");
       setSaveFeedback(
-        `${profile.displayName} (${periodKey}) çevrimdışı kuyruğa kaydedildi; Pi 4 bağlantısı dönünce otomatik aktarılır.`,
+        savedToPi
+          ? `${profile.displayName} (${periodKey}) ekstresi doğrulandı ve Pi 4'e kaydedildi.`
+          : `${profile.displayName} (${periodKey}) çevrimdışı kuyruğa kaydedildi; Pi 4 bağlantısı dönünce otomatik aktarılır.`,
       );
     } catch (err) {
       triggerHaptic("error");
@@ -1143,7 +1174,7 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
           })}
 
           {/* Partial-Payment Reconciliation Selector */}
-          {analysis.reconciliation_hint && (
+          {effectiveReconciliationHint && (
             <View
               style={[
                 styles.reconPanel,
@@ -1154,10 +1185,10 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
               ]}
             >
               <Text style={[styles.reconTitle, { color: theme.accent }]}>
-                Kısmi Ödeme Uzlaştırması ({analysis.reconciliation_hint.period_key})
+                Kısmi Ödeme Uzlaştırması ({effectiveReconciliationHint.period_key})
               </Text>
               <Text style={[styles.reconBody, { color: theme.textSecondary }]}>
-                {analysis.reconciliation_hint.message}
+                {effectiveReconciliationHint.message}
               </Text>
 
               {RECONCILE_CHOICES.map((choice) => {
@@ -1219,9 +1250,9 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({
                 ? "Kaydediliyor..."
                 : unresolvedWarningsCount > 0
                   ? `${unresolvedWarningsCount} Uyarıyı Onayla ve Kaydet`
-                  : isOnline
-                    ? "Onayla ve Pi 4'e Kaydet"
-                    : "Onayla ve Çevrimdışı Kuyruğa Kaydet"}
+                  : savedOnline && !isOfflineSingleEngine
+                    ? "Onayla ve Kaydet"
+                    : "Onayla ve Kaydet (Çevrimdışı Hazır)"}
             </Text>
           </Pressable>
         </View>

@@ -12,6 +12,7 @@ import {
 import { formatTryKurus } from "../domain/financeEngine";
 import type { Card, FinanceRules, Statement } from "../domain/types";
 import { KartPilotApiClient } from "../services/apiClient";
+import type { SaveFinanceRulesOutcome } from "../services/connectivity";
 import { buildDueReminderSchedule } from "../services/notifications";
 import type { ServerConfigState } from "../shell/PatcherBridge";
 import type { UpdateWatcherStatus } from "../shell/UpdateWatcher";
@@ -39,9 +40,12 @@ export interface SettingsScreenProps {
   watcherStatus: UpdateWatcherStatus;
   patcherConfig: ServerConfigState;
   onSaveServerConfig: (url: string, token: string) => Promise<void>;
+  onHealthCheckSuccess: () => void;
   onToggleFaceId: (enabled: boolean) => Promise<{ ok: boolean; message?: string }>;
   onToggleNotifications: (enabled: boolean) => Promise<void>;
-  onSaveFinanceRules: (patch: Partial<FinanceRules>) => Promise<void>;
+  onSaveFinanceRules: (
+    patch: Partial<FinanceRules>,
+  ) => Promise<SaveFinanceRulesOutcome>;
   onCheckUpdateNow: () => Promise<string>;
 }
 
@@ -59,6 +63,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   watcherStatus,
   patcherConfig,
   onSaveServerConfig,
+  onHealthCheckSuccess,
   onToggleFaceId,
   onToggleNotifications,
   onSaveFinanceRules,
@@ -91,7 +96,10 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [bsmvText, setBsmvText] = useState(() =>
     String(Math.round(financeRules.bsmv_rate * 10000) / 100),
   );
-  const [rulesFeedback, setRulesFeedback] = useState<string | null>(null);
+  const [rulesFeedback, setRulesFeedback] = useState<{
+    tone: "success" | "warning" | "error";
+    text: string;
+  } | null>(null);
   const [securityFeedback, setSecurityFeedback] = useState<string | null>(null);
   const [patcherFeedback, setPatcherFeedback] = useState<string | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -150,6 +158,12 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       setServerFeedback(
         `✓ Bağlantı başarılı (${res.service} v${res.version} • ${elapsed} ms)`,
       );
+      if (
+        urlInput.trim().replace(/\/+$/, "") ===
+        serverUrl.trim().replace(/\/+$/, "")
+      ) {
+        onHealthCheckSuccess();
+      }
       triggerHaptic("success");
     } catch (err) {
       setServerFeedback(
@@ -176,13 +190,16 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         (v) => !Number.isFinite(v) || v < 0 || v > 100,
       )
     ) {
-      setRulesFeedback("Lütfen geçerli yüzde (%) ve TL eşik değerleri girin.");
+      setRulesFeedback({
+        tone: "error",
+        text: "Lütfen geçerli yüzde (%) ve TL eşik değerleri girin.",
+      });
       triggerHaptic("error");
       return;
     }
 
     try {
-      await onSaveFinanceRules({
+      const outcome = await onSaveFinanceRules({
         limit_threshold_kurus: threshold,
         low_tier_min_ratio: low / 100,
         high_tier_min_ratio: high / 100,
@@ -191,12 +208,27 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         kkdf_rate: kkdf / 100,
         bsmv_rate: bsmv / 100,
       });
-      setRulesFeedback("BDDK & TCMB kuralları güncellendi.");
-      triggerHaptic("success");
+      if (outcome.synced) {
+        setRulesFeedback({
+          tone: "success",
+          text: outcome.message ?? "BDDK & TCMB kuralları Pi 4 sunucusuna kaydedildi.",
+        });
+        triggerHaptic("success");
+      } else {
+        setRulesFeedback({
+          tone: "warning",
+          text:
+            outcome.warning ??
+            "Pi 4 sunucusuna ulaşılamadı; kurallar yalnızca yerelde önizleniyor.",
+        });
+        triggerHaptic("warning");
+      }
     } catch (err) {
-      setRulesFeedback(
-        err instanceof Error ? err.message : "Finans kuralları kaydedilemedi.",
-      );
+      setRulesFeedback({
+        tone: "error",
+        text:
+          err instanceof Error ? err.message : "Finans kuralları kaydedilemedi.",
+      });
       triggerHaptic("error");
     }
   };
@@ -601,9 +633,35 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         </View>
 
         {rulesFeedback && (
-          <Text style={[styles.feedback, { color: theme.success }]}>
-            {rulesFeedback}
-          </Text>
+          <View
+            style={[
+              styles.rulesFeedbackBox,
+              {
+                backgroundColor:
+                  rulesFeedback.tone === "success"
+                    ? theme.successSoft
+                    : rulesFeedback.tone === "warning"
+                      ? theme.warningSoft
+                      : theme.dangerSoft,
+              },
+            ]}
+          >
+            <Text
+              style={[
+                styles.feedback,
+                {
+                  color:
+                    rulesFeedback.tone === "success"
+                      ? theme.success
+                      : rulesFeedback.tone === "warning"
+                        ? theme.warning
+                        : theme.danger,
+                },
+              ]}
+            >
+              {rulesFeedback.text}
+            </Text>
+          </View>
         )}
 
         <Pressable
@@ -755,6 +813,7 @@ const styles = StyleSheet.create({
   tokenHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
   linkText: { fontSize: 12, fontWeight: "700" },
   feedback: { fontSize: 12, fontWeight: "700" },
+  rulesFeedbackBox: { borderRadius: 12, padding: 10 },
   btnRow: { flexDirection: "row", gap: 10, marginTop: 4 },
   secondaryBtn: {
     flex: 1,

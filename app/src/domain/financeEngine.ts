@@ -6,6 +6,9 @@ import type {
   InterestSimulation,
   PaymentPlanResult,
   PaymentStrategy,
+  Statement,
+  StatementStatus,
+  StatementUpsertInput,
 } from "./types";
 
 export const DEFAULT_FINANCE_RULES: FinanceRules = {
@@ -774,5 +777,287 @@ export function generatePaymentPlan(
     total_baseline_min_only_interest_kurus: totalBaseline,
     total_interest_saved_kurus: totalBaseline - totalProjected,
     allocations,
+  };
+}
+
+export interface OptimisticStatementReconcileParams {
+  existing: Statement | null | undefined;
+  input: StatementUpsertInput;
+  card?: {
+    total_limit_kurus: number;
+    custom_min_ratio: number | null;
+  } | null;
+  rules?: Partial<FinanceRules>;
+  fallbackId: string;
+  nowIso?: string;
+}
+
+function computeStatementStatus(
+  remainingDebtKurus: number,
+  minPaymentKurus: number,
+  remainingMinKurus: number,
+  paidAmountKurus: number,
+): StatementStatus {
+  if (remainingDebtKurus <= 0) {
+    return "paid";
+  }
+  if (
+    (minPaymentKurus > 0 && remainingMinKurus <= 0) ||
+    (minPaymentKurus === 0 && paidAmountKurus > 0)
+  ) {
+    return "min_paid";
+  }
+  return "unpaid";
+}
+
+function serializeAuditPayload(
+  raw: string | Record<string, unknown> | null | undefined,
+): string | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  if (typeof raw === "string") {
+    return raw;
+  }
+  return JSON.stringify(raw);
+}
+
+/**
+ * Reconcile an offline statement upsert optimistically with 1:1 parity to
+ * `server/app/finance/router.py:_upsert_statement_in_conn`, preserving existing
+ * statement IDs and prior payments across `sync_remaining`, `preserve_payments`, and `replace`.
+ */
+export function buildOptimisticStatementReconciliation(
+  params: OptimisticStatementReconcileParams,
+): Statement {
+  const {
+    existing,
+    input,
+    card,
+    rules = DEFAULT_FINANCE_RULES,
+    fallbackId,
+    nowIso = new Date().toISOString(),
+  } = params;
+
+  const currency = (input.currency ?? "TRY").trim().toUpperCase() || "TRY";
+  const periodKey =
+    input.period_key?.trim() ||
+    (input.statement_date ? input.statement_date.slice(0, 7) : nowIso.slice(0, 7));
+
+  if (!existing) {
+    const stmtDebt =
+      input.statement_debt_kurus !== null &&
+      input.statement_debt_kurus !== undefined
+        ? Math.max(0, Math.trunc(input.statement_debt_kurus))
+        : Math.max(0, Math.trunc(input.remaining_statement_debt_kurus ?? 0));
+
+    let paid =
+      input.paid_amount_kurus !== null && input.paid_amount_kurus !== undefined
+        ? Math.max(0, Math.trunc(input.paid_amount_kurus))
+        : 0;
+
+    let remDebt: number;
+    if (
+      input.remaining_statement_debt_kurus !== null &&
+      input.remaining_statement_debt_kurus !== undefined
+    ) {
+      remDebt = Math.max(0, Math.trunc(input.remaining_statement_debt_kurus));
+      if (
+        (input.paid_amount_kurus === null ||
+          input.paid_amount_kurus === undefined) &&
+        stmtDebt > remDebt
+      ) {
+        paid = stmtDebt - remDebt;
+      }
+    } else {
+      remDebt = Math.max(0, stmtDebt - paid);
+    }
+
+    const minPay =
+      input.min_payment_kurus !== null && input.min_payment_kurus !== undefined
+        ? Math.max(0, Math.trunc(input.min_payment_kurus))
+        : calculateBddkMinimumKurus(
+            stmtDebt,
+            card?.total_limit_kurus ?? 0,
+            rules,
+            card?.custom_min_ratio ?? null,
+          ).minPaymentKurus;
+
+    const remMin =
+      input.remaining_min_payment_kurus !== null &&
+      input.remaining_min_payment_kurus !== undefined
+        ? Math.min(
+            remDebt,
+            Math.max(0, Math.trunc(input.remaining_min_payment_kurus)),
+          )
+        : Math.min(remDebt, Math.max(0, minPay - paid));
+
+    const unbilled = Math.max(0, Math.trunc(input.unbilled_spending_kurus ?? 0));
+    const stmtId =
+      input.id && input.id.trim().length > 0 ? input.id.trim() : fallbackId;
+
+    return {
+      id: stmtId,
+      card_id: input.card_id,
+      period_key: periodKey,
+      currency,
+      statement_date: input.statement_date ?? null,
+      due_date: input.due_date ?? null,
+      statement_debt_kurus: stmtDebt,
+      remaining_statement_debt_kurus: remDebt,
+      min_payment_kurus: minPay,
+      remaining_min_payment_kurus: remMin,
+      unbilled_spending_kurus: unbilled,
+      paid_amount_kurus: paid,
+      status: computeStatementStatus(remDebt, minPay, remMin, paid),
+      verification_status: input.verification_status ?? "verified",
+      ocr_audit_json: serializeAuditPayload(input.ocr_audit_json),
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+  }
+
+  const prevStmtDebt = existing.statement_debt_kurus;
+  const prevMinPay = existing.min_payment_kurus;
+  const prevPaid = existing.paid_amount_kurus;
+  const mode = input.reconcile_mode ?? "preserve_payments";
+
+  let stmtDebt: number;
+  let paid: number;
+  let remDebt: number;
+  let minPay: number;
+  let remMin: number;
+
+  if (mode === "replace") {
+    stmtDebt =
+      input.statement_debt_kurus !== null &&
+      input.statement_debt_kurus !== undefined
+        ? Math.max(0, Math.trunc(input.statement_debt_kurus))
+        : prevStmtDebt;
+    paid =
+      input.paid_amount_kurus !== null && input.paid_amount_kurus !== undefined
+        ? Math.max(0, Math.trunc(input.paid_amount_kurus))
+        : 0;
+    if (
+      input.remaining_statement_debt_kurus !== null &&
+      input.remaining_statement_debt_kurus !== undefined
+    ) {
+      remDebt = Math.max(0, Math.trunc(input.remaining_statement_debt_kurus));
+      if (
+        (input.paid_amount_kurus === null ||
+          input.paid_amount_kurus === undefined) &&
+        stmtDebt > remDebt
+      ) {
+        paid = stmtDebt - remDebt;
+      }
+    } else {
+      remDebt = Math.max(0, stmtDebt - paid);
+    }
+    minPay =
+      input.min_payment_kurus !== null && input.min_payment_kurus !== undefined
+        ? Math.max(0, Math.trunc(input.min_payment_kurus))
+        : prevMinPay;
+    remMin =
+      input.remaining_min_payment_kurus !== null &&
+      input.remaining_min_payment_kurus !== undefined
+        ? Math.min(
+            remDebt,
+            Math.max(0, Math.trunc(input.remaining_min_payment_kurus)),
+          )
+        : Math.min(remDebt, Math.max(0, minPay - paid));
+  } else {
+    if (mode === "sync_remaining") {
+      if (
+        input.statement_debt_kurus === null ||
+        input.statement_debt_kurus === undefined
+      ) {
+        stmtDebt = prevStmtDebt;
+      } else if (
+        input.remaining_statement_debt_kurus !== null &&
+        input.remaining_statement_debt_kurus !== undefined &&
+        Math.trunc(input.statement_debt_kurus) ===
+          Math.trunc(input.remaining_statement_debt_kurus) &&
+        prevPaid > 0 &&
+        prevStmtDebt > Math.trunc(input.remaining_statement_debt_kurus)
+      ) {
+        stmtDebt = prevStmtDebt;
+      } else {
+        stmtDebt = Math.max(0, Math.trunc(input.statement_debt_kurus));
+      }
+    } else {
+      stmtDebt =
+        input.statement_debt_kurus !== null &&
+        input.statement_debt_kurus !== undefined
+          ? Math.max(0, Math.trunc(input.statement_debt_kurus))
+          : prevStmtDebt;
+    }
+
+    paid = prevPaid;
+    const expectedRem = Math.max(0, stmtDebt - paid);
+    if (
+      input.remaining_statement_debt_kurus !== null &&
+      input.remaining_statement_debt_kurus !== undefined
+    ) {
+      const scannedRem = Math.max(
+        0,
+        Math.trunc(input.remaining_statement_debt_kurus),
+      );
+      remDebt = Math.min(scannedRem, expectedRem);
+      paid = Math.max(prevPaid, stmtDebt - remDebt);
+    } else {
+      remDebt = expectedRem;
+    }
+
+    minPay =
+      input.min_payment_kurus !== null && input.min_payment_kurus !== undefined
+        ? Math.max(0, Math.trunc(input.min_payment_kurus))
+        : prevMinPay;
+    const expectedRemMin = Math.min(remDebt, Math.max(0, minPay - paid));
+    if (
+      input.remaining_min_payment_kurus !== null &&
+      input.remaining_min_payment_kurus !== undefined &&
+      mode === "sync_remaining"
+    ) {
+      remMin = Math.min(
+        Math.max(0, Math.trunc(input.remaining_min_payment_kurus)),
+        expectedRemMin,
+      );
+    } else {
+      remMin = expectedRemMin;
+    }
+  }
+
+  return {
+    id: existing.id,
+    card_id: input.card_id,
+    period_key: existing.period_key || periodKey,
+    currency: existing.currency || currency,
+    statement_date:
+      input.statement_date !== undefined && input.statement_date !== null
+        ? input.statement_date
+        : existing.statement_date,
+    due_date:
+      input.due_date !== undefined && input.due_date !== null
+        ? input.due_date
+        : existing.due_date,
+    statement_debt_kurus: stmtDebt,
+    remaining_statement_debt_kurus: remDebt,
+    min_payment_kurus: minPay,
+    remaining_min_payment_kurus: remMin,
+    unbilled_spending_kurus:
+      input.unbilled_spending_kurus !== null &&
+      input.unbilled_spending_kurus !== undefined
+        ? Math.max(0, Math.trunc(input.unbilled_spending_kurus))
+        : existing.unbilled_spending_kurus,
+    paid_amount_kurus: paid,
+    status: computeStatementStatus(remDebt, minPay, remMin, paid),
+    verification_status:
+      input.verification_status ?? existing.verification_status,
+    ocr_audit_json:
+      input.ocr_audit_json !== undefined && input.ocr_audit_json !== null
+        ? serializeAuditPayload(input.ocr_audit_json)
+        : existing.ocr_audit_json,
+    created_at: existing.created_at,
+    updated_at: nowIso,
   };
 }

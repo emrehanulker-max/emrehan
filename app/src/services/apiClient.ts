@@ -75,6 +75,28 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * Return true when an error indicates transport/reachability failure rather than
+ * an authoritative HTTP validation/application error from the Pi 4 server.
+ */
+export function isNetworkLikeError(err: unknown): boolean {
+  if (err instanceof ApiError) {
+    return err.isNetworkError || err.isTimeout || err.status === 0;
+  }
+  if (err instanceof TypeError) {
+    return true;
+  }
+  if (
+    typeof err === "object" &&
+    err !== null &&
+    "isNetworkError" in err &&
+    Boolean((err as { isNetworkError?: unknown }).isNetworkError)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function normalizeServerUrl(url: string): string {
   return url.trim().replace(/\/+$/, "");
 }

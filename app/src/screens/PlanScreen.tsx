@@ -20,7 +20,8 @@ import type {
   PaymentStrategy,
   Statement,
 } from "../domain/types";
-import type { KartPilotApiClient } from "../services/apiClient";
+import { isNetworkLikeError, type KartPilotApiClient } from "../services/apiClient";
+import { executeWithConnectivityProbe } from "../services/connectivity";
 import type { OfflineSnapshot, OfflineSyncStore } from "../services/offlineStore";
 import {
   TABULAR_NUMS,
@@ -37,10 +38,10 @@ export interface PlanScreenProps {
   cards: readonly Card[];
   statements: readonly Statement[];
   financeRules: FinanceRules;
-  isOnline: boolean;
   apiClient: KartPilotApiClient;
   offlineStore: OfflineSyncStore;
   onRefresh: () => Promise<void>;
+  onConnectivityChange: (online: boolean) => void;
   onUpsertLocalSnapshot: (
     updater: (prev: OfflineSnapshot) => OfflineSnapshot,
   ) => Promise<void>;
@@ -57,10 +58,10 @@ export const PlanScreen: React.FC<PlanScreenProps> = ({
   cards,
   statements,
   financeRules,
-  isOnline,
   apiClient,
   offlineStore,
   onRefresh,
+  onConnectivityChange,
   onUpsertLocalSnapshot,
 }) => {
   const unpaidStatements = useMemo(() => {
@@ -128,7 +129,7 @@ export const PlanScreen: React.FC<PlanScreenProps> = ({
   );
 
   useEffect(() => {
-    if (!isOnline || unpaidStatements.length === 0) {
+    if (unpaidStatements.length === 0 || !apiClient.serverUrl.trim()) {
       setServerPlan(null);
       return;
     }
@@ -138,11 +139,15 @@ export const PlanScreen: React.FC<PlanScreenProps> = ({
         .generatePlan({ budget_kurus: Math.max(0, budgetKurus), strategy })
         .then((res) => {
           if (!cancelled) {
+            onConnectivityChange(true);
             setServerPlan(res);
           }
         })
-        .catch(() => {
+        .catch((err) => {
           if (!cancelled) {
+            if (isNetworkLikeError(err)) {
+              onConnectivityChange(false);
+            }
             setServerPlan(null);
           }
         });
@@ -155,7 +160,7 @@ export const PlanScreen: React.FC<PlanScreenProps> = ({
   }, [
     apiClient,
     budgetKurus,
-    isOnline,
+    onConnectivityChange,
     strategy,
     totalDebtKurus,
     totalMinKurus,
@@ -203,70 +208,66 @@ export const PlanScreen: React.FC<PlanScreenProps> = ({
     };
 
     try {
-      if (isOnline) {
-        try {
+      const savedOnline = await executeWithConnectivityProbe({
+        serverUrl: apiClient.serverUrl,
+        onConnectivityChange,
+        runOnline: async () => {
           await apiClient.recordPayment(input);
           await onRefresh();
-          triggerHaptic("success");
-          setPaidFeedback(
-            `${cardLabel} için ${formatTryKurus(amountKurus)} ödeme kaydedildi.`,
+          return true;
+        },
+        runOfflineFallback: async () => {
+          await offlineStore.enqueueMutation(
+            "record_payment",
+            input as unknown as Record<string, unknown>,
           );
-          return;
-        } catch (err) {
-          if (
-            !(
-              err instanceof Error &&
-              "isNetworkError" in err &&
-              (err as { isNetworkError?: boolean }).isNetworkError
-            )
-          ) {
-            throw err;
-          }
-        }
-      }
+          const nowIso = new Date().toISOString();
+          await onUpsertLocalSnapshot((prev) => ({
+            ...prev,
+            statements: prev.statements.map((stmt) => {
+              if (stmt.id !== statementId) return stmt;
+              const newPaid = stmt.paid_amount_kurus + amountKurus;
+              const newRem = Math.max(
+                0,
+                stmt.remaining_statement_debt_kurus - amountKurus,
+              );
+              const newRemMin = Math.min(
+                newRem,
+                Math.max(0, stmt.remaining_min_payment_kurus - amountKurus),
+              );
+              const newStatus =
+                newRem <= 0 ? "paid" : newRemMin <= 0 ? "min_paid" : "unpaid";
+              return {
+                ...stmt,
+                paid_amount_kurus: newPaid,
+                remaining_statement_debt_kurus: newRem,
+                remaining_min_payment_kurus: newRemMin,
+                status: newStatus,
+                updated_at: nowIso,
+              };
+            }),
+            payments: [
+              {
+                id: paymentId,
+                statement_id: statementId,
+                card_id: cardId,
+                amount_kurus: amountKurus,
+                paid_at: input.paid_at ?? nowIso,
+                note: input.note ?? null,
+                created_at: nowIso,
+              },
+              ...prev.payments,
+            ],
+          }));
+          return false;
+        },
+      });
 
-      await offlineStore.enqueueMutation(
-        "record_payment",
-        input as unknown as Record<string, unknown>,
-      );
-      const nowIso = new Date().toISOString();
-      await onUpsertLocalSnapshot((prev) => ({
-        ...prev,
-        statements: prev.statements.map((stmt) => {
-          if (stmt.id !== statementId) return stmt;
-          const newPaid = stmt.paid_amount_kurus + amountKurus;
-          const newRem = Math.max(0, stmt.remaining_statement_debt_kurus - amountKurus);
-          const newRemMin = Math.min(
-            newRem,
-            Math.max(0, stmt.remaining_min_payment_kurus - amountKurus),
-          );
-          const newStatus =
-            newRem <= 0 ? "paid" : newRemMin <= 0 ? "min_paid" : "unpaid";
-          return {
-            ...stmt,
-            paid_amount_kurus: newPaid,
-            remaining_statement_debt_kurus: newRem,
-            remaining_min_payment_kurus: newRemMin,
-            status: newStatus,
-            updated_at: nowIso,
-          };
-        }),
-        payments: [
-          {
-            id: paymentId,
-            statement_id: statementId,
-            card_id: cardId,
-            amount_kurus: amountKurus,
-            paid_at: input.paid_at ?? nowIso,
-            note: input.note ?? null,
-            created_at: nowIso,
-          },
-          ...prev.payments,
-        ],
-      }));
       triggerHaptic("success");
       setPaidFeedback(
-        `${cardLabel} için ${formatTryKurus(amountKurus)} ödeme çevrimdışı kuyruğa kaydedildi.`,
+        savedOnline
+          ? `${cardLabel} için ${formatTryKurus(amountKurus)} ödeme kaydedildi.`
+          : `${cardLabel} için ${formatTryKurus(amountKurus)} ödeme çevrimdışı kuyruğa kaydedildi.`,
       );
     } catch (err) {
       triggerHaptic("error");

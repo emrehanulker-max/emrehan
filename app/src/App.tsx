@@ -7,6 +7,7 @@ import {
   Text,
   View,
 } from "react-native";
+import { AppState } from "react-native";
 import {
   SafeAreaProvider,
   useSafeAreaInsets,
@@ -33,6 +34,10 @@ import {
   createDefaultStorage,
   type OfflineSnapshot,
 } from "./services/offlineStore";
+import {
+  saveFinanceRulesWithStatus,
+  type SaveFinanceRulesOutcome,
+} from "./services/connectivity";
 import {
   PatcherBridge,
   type ServerConfigState,
@@ -139,6 +144,7 @@ function KartPilotRootContent({ webContext }: AppProps) {
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [pendingMutationCount, setPendingMutationCount] = useState(0);
   const [isOnline, setIsOnline] = useState(false);
+  const isOnlineRef = useRef(false);
   const [isSyncing, setIsSyncing] = useState(false);
 
   const [watcherStatus, setWatcherStatus] = useState<UpdateWatcherStatus>({
@@ -176,40 +182,65 @@ function KartPilotRootContent({ webContext }: AppProps) {
     setPendingMutationCount(queue.length);
   }, [offlineStore]);
 
+  const refreshInFlightRef = useRef<Promise<void> | null>(null);
+  const lastResumeRefreshAtRef = useRef<number>(0);
+
   const refreshAllData = useCallback(async () => {
-    setIsSyncing(true);
-    try {
-      await offlineStore.flushQueue(apiClient);
-      await refreshQueueCount();
-
-      const [dashRes, cardsRes, stmtsRes, paysRes, settingsRes] =
-        await Promise.all([
-          apiClient.getDashboard(),
-          apiClient.listCards(false),
-          apiClient.listStatements(),
-          apiClient.listPayments(),
-          apiClient.getSettings(),
-        ]);
-
-      const nowIso = new Date().toISOString();
-      const savedSnap = await offlineStore.saveSnapshot({
-        cards: cardsRes,
-        statements: stmtsRes,
-        payments: paysRes,
-        financeRules: settingsRes.finance_rules,
-        lastSyncedAt: nowIso,
-      });
-
-      applySnapshotToState(savedSnap);
-      setDashboard(dashRes);
-      setIsOnline(true);
-    } catch {
-      setIsOnline(false);
-      await refreshQueueCount();
-    } finally {
-      setIsSyncing(false);
+    if (refreshInFlightRef.current) {
+      return refreshInFlightRef.current;
     }
+    const run = (async () => {
+      setIsSyncing(true);
+      try {
+        await offlineStore.flushQueue(apiClient);
+        await refreshQueueCount();
+
+        const [dashRes, cardsRes, stmtsRes, paysRes, settingsRes] =
+          await Promise.all([
+            apiClient.getDashboard(),
+            apiClient.listCards(false),
+            apiClient.listStatements(),
+            apiClient.listPayments(),
+            apiClient.getSettings(),
+          ]);
+
+        const nowIso = new Date().toISOString();
+        const savedSnap = await offlineStore.saveSnapshot({
+          cards: cardsRes,
+          statements: stmtsRes,
+          payments: paysRes,
+          financeRules: settingsRes.finance_rules,
+          lastSyncedAt: nowIso,
+        });
+
+        applySnapshotToState(savedSnap);
+        setDashboard(dashRes);
+        isOnlineRef.current = true;
+        setIsOnline(true);
+      } catch {
+        isOnlineRef.current = false;
+        setIsOnline(false);
+        await refreshQueueCount();
+      } finally {
+        setIsSyncing(false);
+        refreshInFlightRef.current = null;
+      }
+    })();
+    refreshInFlightRef.current = run;
+    return run;
   }, [apiClient, applySnapshotToState, offlineStore, refreshQueueCount]);
+
+  const handleConnectivityChange = useCallback(
+    (online: boolean) => {
+      const wasOffline = !isOnlineRef.current;
+      isOnlineRef.current = online;
+      setIsOnline(online);
+      if (wasOffline && online && !refreshInFlightRef.current) {
+        void refreshAllData();
+      }
+    },
+    [refreshAllData],
+  );
 
   // 1. Native Boot Watchdog health confirmation + cached snapshot hydration
   useEffect(() => {
@@ -271,10 +302,57 @@ function KartPilotRootContent({ webContext }: AppProps) {
     };
   }, [applySnapshotToState, offlineStore, storage]);
 
-  // 2. Initial & config-change Pi 4 sync
+  // 2. Initial, config-change, and foreground-resume Pi 4 sync
   useEffect(() => {
     if (!prefsLoaded) return;
     void refreshAllData();
+
+    const triggerResumeRefresh = () => {
+      const now = Date.now();
+      if (now - lastResumeRefreshAtRef.current < 2000) {
+        return;
+      }
+      lastResumeRefreshAtRef.current = now;
+      void refreshAllData();
+    };
+
+    const appStateSub =
+      typeof AppState?.addEventListener === "function"
+        ? AppState.addEventListener("change", (nextState) => {
+            if (nextState === "active") {
+              triggerResumeRefresh();
+            }
+          })
+        : null;
+
+    const onVisibilityChange = () => {
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState === "visible"
+      ) {
+        triggerResumeRefresh();
+      }
+    };
+    const onWindowFocus = () => {
+      triggerResumeRefresh();
+    };
+
+    if (typeof document !== "undefined" && document.addEventListener) {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    if (typeof window !== "undefined" && window.addEventListener) {
+      window.addEventListener("focus", onWindowFocus);
+    }
+
+    return () => {
+      appStateSub?.remove();
+      if (typeof document !== "undefined" && document.removeEventListener) {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+      if (typeof window !== "undefined" && window.removeEventListener) {
+        window.removeEventListener("focus", onWindowFocus);
+      }
+    };
   }, [prefsLoaded, refreshAllData]);
 
   // 3. Local iOS due-date notification scheduler
@@ -401,19 +479,19 @@ function KartPilotRootContent({ webContext }: AppProps) {
   );
 
   const handleSaveFinanceRules = useCallback(
-    async (patch: Partial<FinanceRules>) => {
-      const merged: FinanceRules = { ...financeRules, ...patch };
-      if (isOnline) {
-        const res = await apiClient.updateFinanceRules(patch);
-        setFinanceRules(res.finance_rules);
-        await offlineStore.saveSnapshot({ financeRules: res.finance_rules });
-      } else {
-        setFinanceRules(merged);
-        await offlineStore.saveSnapshot({ financeRules: merged });
-      }
+    async (patch: Partial<FinanceRules>): Promise<SaveFinanceRulesOutcome> => {
+      const outcome = await saveFinanceRulesWithStatus({
+        apiClient,
+        offlineStore,
+        currentRules: financeRules,
+        patch,
+        onConnectivityChange: handleConnectivityChange,
+      });
+      setFinanceRules(outcome.rules);
       setDashboard(null);
+      return outcome;
     },
-    [apiClient, financeRules, isOnline, offlineStore],
+    [apiClient, financeRules, handleConnectivityChange, offlineStore],
   );
 
   const handleCheckUpdateNow = useCallback(async (): Promise<string> => {
@@ -525,10 +603,10 @@ function KartPilotRootContent({ webContext }: AppProps) {
             cards={cards}
             statements={statements}
             payments={payments}
-            isOnline={isOnline}
             apiClient={apiClient}
             offlineStore={offlineStore}
             onRefresh={refreshAllData}
+            onConnectivityChange={handleConnectivityChange}
             onUpsertLocalSnapshot={handleUpsertLocalSnapshot}
             onNavigateToScanCard={(cardId) => {
               setScanPreselectedCardId(cardId);
@@ -544,11 +622,11 @@ function KartPilotRootContent({ webContext }: AppProps) {
             cards={cards}
             statements={statements}
             financeRules={financeRules}
-            isOnline={isOnline}
             preselectedCardId={scanPreselectedCardId}
             apiClient={apiClient}
             offlineStore={offlineStore}
             onRefresh={refreshAllData}
+            onConnectivityChange={handleConnectivityChange}
             onUpsertLocalSnapshot={handleUpsertLocalSnapshot}
             onNavigateTab={setActiveTab}
           />
@@ -560,10 +638,10 @@ function KartPilotRootContent({ webContext }: AppProps) {
             cards={cards}
             statements={statements}
             financeRules={financeRules}
-            isOnline={isOnline}
             apiClient={apiClient}
             offlineStore={offlineStore}
             onRefresh={refreshAllData}
+            onConnectivityChange={handleConnectivityChange}
             onUpsertLocalSnapshot={handleUpsertLocalSnapshot}
           />
         )}
@@ -585,6 +663,7 @@ function KartPilotRootContent({ webContext }: AppProps) {
             watcherStatus={watcherStatus}
             patcherConfig={patcherConfig}
             onSaveServerConfig={handleSaveServerConfig}
+            onHealthCheckSuccess={() => handleConnectivityChange(true)}
             onToggleFaceId={handleToggleFaceId}
             onToggleNotifications={handleToggleNotifications}
             onSaveFinanceRules={handleSaveFinanceRules}
