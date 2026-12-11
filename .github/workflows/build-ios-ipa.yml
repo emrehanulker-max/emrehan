@@ -70,16 +70,27 @@ jobs:
             echo "Missing Xcode workspace after pod install"
             exit 1
           fi
+          set +e
           xcodebuild \
             -workspace "${WORKSPACE_PATH}" \
             -scheme KartPilot \
             -configuration Release \
             -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
             -archivePath "${RUNNER_TEMP}/KartPilot.xcarchive" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            archive
+            archive 2>&1 | tee "${RUNNER_TEMP}/xcodebuild.log"
+          XC_STATUS=${PIPESTATUS[0]}
+          set -e
+          if [ "${XC_STATUS}" -ne 0 ]; then
+            echo "=== XCODEBUILD ERROR SUMMARY ==="
+            grep -E '(error:|fatal error:|Undefined symbols|ARCHIVE FAILED|ld: )' "${RUNNER_TEMP}/xcodebuild.log" | tail -n 30 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit "${XC_STATUS}"
+          fi
 
       - name: Package Payload/KartPilot.app into unsigned .ipa
         run: |

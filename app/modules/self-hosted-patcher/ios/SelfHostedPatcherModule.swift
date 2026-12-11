@@ -1255,7 +1255,7 @@ public final class SelfHostedPatcherCoordinator {
     return Self.computePercentStatic(downloaded: downloaded, total: total)
   }
 
-  private static func computePercentStatic(downloaded: Int64, total: Int64) -> Double {
+  nonisolated private static func computePercentStatic(downloaded: Int64, total: Int64) -> Double {
     guard total > 0 else { return 100.0 }
     return min(100.0, max(0.0, (Double(downloaded) / Double(total)) * 100.0))
   }

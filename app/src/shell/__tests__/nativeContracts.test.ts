@@ -310,6 +310,7 @@ public class AppDelegate: ExpoAppDelegate {
       String.raw`"\(safeVersion)-b\(buildNumber)-\(releaseHash.prefix(8))"`,
     );
     expect(patcherSrc).toContain("previousState.releaseHash != manifest.releaseHash");
+    expect(patcherSrc).toContain("nonisolated private static func computePercentStatic");
     expect(visionSrc).toContain("x.isFinite && y.isFinite && w.isFinite && h.isFinite");
 
     // Apple Vision OCR contracts
