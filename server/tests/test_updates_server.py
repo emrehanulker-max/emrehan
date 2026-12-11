@@ -612,3 +612,72 @@ def test_sse_events_and_hub_prunes_dead_connections(
         assert hub.connected_count == 0
 
     asyncio.run(_exercise_hub())
+
+
+def test_manifest_accepts_publish_secret_and_rejects_bad_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, settings, _ = _create_test_app(tmp_path, monkeypatch)
+    ios_bytes = b"console.log('publish secret manifest auth');\n"
+    manifest = _make_manifest(
+        "1.0.0",
+        1,
+        ios_files=[("ios/main.ios.jsbundle", ios_bytes, "application/javascript")],
+    )
+
+    with TestClient(app) as client:
+        assert (
+            client.get(
+                "/updates/manifest.json",
+                headers={"X-Publish-Secret": settings.publish_secret},
+            ).status_code
+            == 404
+        )
+        assert client.get("/updates/manifest.json").status_code == 401
+        assert (
+            client.get(
+                "/updates/manifest.json",
+                headers={"X-Publish-Secret": "wrong-publish-secret"},
+            ).status_code
+            == 401
+        )
+        assert (
+            client.get(
+                "/updates/manifest.json",
+                headers={"X-Publish-Secret": settings.app_token},
+            ).status_code
+            == 401
+        )
+        assert (
+            client.get(
+                "/updates/manifest.json",
+                headers={"X-Publish-Secret": ""},
+            ).status_code
+            == 401
+        )
+
+        pub = client.post(
+            "/admin/publish",
+            headers={"X-Publish-Secret": settings.publish_secret},
+            data={"manifest": json.dumps(manifest)},
+            files=[("files", ("main.ios.jsbundle", ios_bytes, "application/javascript"))],
+        )
+        assert pub.status_code == 200
+
+        resp = client.get(
+            "/updates/manifest.json",
+            headers={"X-Publish-Secret": settings.publish_secret},
+        )
+        assert resp.status_code == 200
+        assert "no-store" in resp.headers["cache-control"].lower()
+        assert resp.json()["version"] == "1.0.0"
+        assert resp.json()["buildNumber"] == 1
+
+        # Reject wrong publish secret even after release exists
+        assert (
+            client.get(
+                "/updates/manifest.json",
+                headers={"X-Publish-Secret": "invalid"},
+            ).status_code
+            == 401
+        )

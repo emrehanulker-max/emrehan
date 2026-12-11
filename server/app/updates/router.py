@@ -32,6 +32,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from app.auth import (
     make_app_auth_dependency,
     make_publish_auth_dependency,
+    require_publish_auth,
     verify_ws_token,
 )
 from app.config import Settings
@@ -474,6 +475,29 @@ def _make_app_or_query_auth_dependency(settings: Settings) -> Callable[..., str]
     return _app_or_query_auth
 
 
+def _make_manifest_auth_dependency(settings: Settings) -> Callable[..., str]:
+    app_or_query_auth = _make_app_or_query_auth_dependency(settings)
+
+    def _manifest_auth(
+        x_auth_token: str | None = Header(default=None, alias="X-Auth-Token"),
+        authorization: str | None = Header(default=None, alias="Authorization"),
+        x_publish_secret: str | None = Header(default=None, alias="X-Publish-Secret"),
+        token: str | None = Query(default=None),
+    ) -> str:
+        if x_publish_secret is not None:
+            return require_publish_auth(
+                settings=settings,
+                x_publish_secret=x_publish_secret,
+            )
+        return app_or_query_auth(
+            x_auth_token=x_auth_token,
+            authorization=authorization,
+            token=token,
+        )
+
+    return _manifest_auth
+
+
 async def _handle_ws_loop(websocket: WebSocket) -> None:
     while True:
         event = await websocket.receive()
@@ -509,11 +533,12 @@ def create_updates_router(settings: Settings, hub: UpdateBroadcastHub) -> APIRou
     manifest_path = updates_dir / "manifest.json"
 
     app_or_query_auth = _make_app_or_query_auth_dependency(settings)
+    manifest_auth = _make_manifest_auth_dependency(settings)
     publish_auth = make_publish_auth_dependency(settings)
 
     router = APIRouter()
 
-    @router.get("/updates/manifest.json", dependencies=[Depends(app_or_query_auth)])
+    @router.get("/updates/manifest.json", dependencies=[Depends(manifest_auth)])
     async def get_manifest() -> Response:
         if not manifest_path.is_file():
             return JSONResponse(

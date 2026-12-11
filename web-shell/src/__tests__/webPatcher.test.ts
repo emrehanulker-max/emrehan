@@ -1135,4 +1135,98 @@ describe("Task 8 Web/PWA Shell & Live Patcher", () => {
 
     engine.stop();
   });
+
+  it("test_throwing_execute_hotswap_preserves_prior_active_manifest_and_clears_failed_boot", async () => {
+    const store = await createPersistentStore({
+      isSecureContext: false,
+      dbName: `kartpilot-test-hotswap-rollback-${Date.now()}-${Math.random()}`,
+    });
+
+    const v1Bytes = utf8ToBytes("export const v = 1;");
+    const v2Bytes = utf8ToBytes("throw new Error('broken v2 bundle');");
+    const v1Manifest = makeWebManifest("1.0.0", 1, [
+      {
+        path: "assets/index.web-test.js",
+        bytes: v1Bytes,
+        mimeType: "application/javascript",
+      },
+    ]);
+    const v2Manifest = makeWebManifest("1.0.1", 2, [
+      {
+        path: "assets/index.web-test.js",
+        bytes: v2Bytes,
+        mimeType: "application/javascript",
+      },
+    ]);
+
+    await store.writeBlob(v1Manifest.platforms.web!.files[0].sha256, v1Bytes);
+    await store.setActiveManifest(v1Manifest);
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/updates/manifest.json") {
+        return new Response(JSON.stringify(v1Manifest), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname === v2Manifest.platforms.web!.files[0].url) {
+        return new Response(v2Bytes, {
+          status: 200,
+          headers: { "Content-Length": String(v2Bytes.byteLength) },
+        });
+      }
+      if (url.pathname === v1Manifest.platforms.web!.files[0].url) {
+        return new Response(v1Bytes, {
+          status: 200,
+          headers: { "Content-Length": String(v1Bytes.byteLength) },
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+
+    const overlayRoot = document.createElement("div");
+    const appRoot = document.createElement("div");
+    document.body.append(overlayRoot, appRoot);
+    const overlay = new PatcherOverlayController(overlayRoot);
+
+    // 1) Cached boot mount fails once -> activeManifest must stay null so checkNow('boot') recovers
+    let bootCalls = 0;
+    const onHotSwapBoot = vi.fn(async (manifest: UpdateManifest) => {
+      bootCalls += 1;
+      if (bootCalls === 1) {
+        throw new Error("Cached boot mount crashed");
+      }
+      if (manifest.version === "1.0.1") {
+        throw new Error("Broken v2 mount");
+      }
+    });
+
+    const engine = new WebPatcherEngine({
+      serverUrl: "http://192.168.1.44:8420",
+      authToken: "secret-token",
+      store,
+      overlay,
+      appContainer: appRoot,
+      completionHoldMs: 0,
+      fadeOutDurationMs: 0,
+      fetchImpl,
+      webSocketFactory: (url) => new MockWebSocket(url),
+      onHotSwap: onHotSwapBoot,
+    });
+
+    await engine.bootAndStart();
+    // First boot cached mount threw, so checkNow('boot') was NOT skipped and re-mounted v1Manifest cleanly
+    expect(onHotSwapBoot).toHaveBeenCalledTimes(2);
+    expect(engine.getActiveManifest()).toEqual(v1Manifest);
+    expect(await store.getActiveManifest()).toEqual(v1Manifest);
+
+    // 2) Applying v2Manifest whose executeHotSwap throws must preserve prior v1Manifest in store and memory
+    await expect(engine.applyManifest(v2Manifest)).rejects.toThrow("Broken v2 mount");
+    expect(engine.getActiveManifest()).toEqual(v1Manifest);
+    expect(await store.getActiveManifest()).toEqual(v1Manifest);
+    expect(overlayRoot.textContent).toContain("Broken v2 mount");
+
+    engine.stop();
+  });
 });

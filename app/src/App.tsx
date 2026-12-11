@@ -28,7 +28,10 @@ import { PlanScreen } from "./screens/PlanScreen";
 import { ScanScreen } from "./screens/ScanScreen";
 import { SettingsScreen } from "./screens/SettingsScreen";
 import { KartPilotApiClient } from "./services/apiClient";
-import { syncLocalNotifications } from "./services/notifications";
+import {
+  cancelDueReminders,
+  syncLocalNotifications,
+} from "./services/notifications";
 import {
   OfflineSyncStore,
   createDefaultStorage,
@@ -45,6 +48,8 @@ import {
 } from "./shell/PatcherBridge";
 import {
   UpdateWatcher,
+  runManualUpdateCheck,
+  shouldStartAppUpdateWatcher,
   type UpdateWatcherStatus,
 } from "./shell/UpdateWatcher";
 import {
@@ -361,9 +366,33 @@ function KartPilotRootContent({ webContext }: AppProps) {
     void syncLocalNotifications(statements, cards);
   }, [cards, prefs.notificationsEnabled, prefsLoaded, statements]);
 
+  const hasWebShellUpdater = Boolean(webContext?.onRequestUpdateCheck);
+
   // 4. Live 3-Way UpdateWatcher (WS + 5000ms no-store poll + AppState/visibility/focus)
+  // When running inside web-shell, WebPatcherEngine already runs the 3-way detector.
   const watcherRef = useRef<UpdateWatcher | null>(null);
   useEffect(() => {
+    const sub = PatcherBridge.subscribeProgress((snapshot) => {
+      setPatcherSnapshot(snapshot);
+      if (!PatcherBridge.isNativeAvailable()) {
+        const shouldShow =
+          snapshot.phase === "downloading" ||
+          snapshot.phase === "verifying" ||
+          snapshot.phase === "completed" ||
+          snapshot.phase === "applying" ||
+          snapshot.phase === "error";
+        setPatcherModalVisible(shouldShow);
+      }
+    });
+
+    if (!shouldStartAppUpdateWatcher(hasWebShellUpdater ? webContext : null)) {
+      watcherRef.current = null;
+      return () => {
+        sub.remove();
+        watcherRef.current = null;
+      };
+    }
+
     const watcher = new UpdateWatcher({
       serverUrl,
       authToken,
@@ -379,25 +408,12 @@ function KartPilotRootContent({ webContext }: AppProps) {
     watcherRef.current = watcher;
     watcher.start();
 
-    const sub = PatcherBridge.subscribeProgress((snapshot) => {
-      setPatcherSnapshot(snapshot);
-      if (!PatcherBridge.isNativeAvailable()) {
-        const shouldShow =
-          snapshot.phase === "downloading" ||
-          snapshot.phase === "verifying" ||
-          snapshot.phase === "completed" ||
-          snapshot.phase === "applying" ||
-          snapshot.phase === "error";
-        setPatcherModalVisible(shouldShow);
-      }
-    });
-
     return () => {
       sub.remove();
       watcher.stop();
       watcherRef.current = null;
     };
-  }, [authToken, patcherConfig.releaseHash, serverUrl]);
+  }, [authToken, hasWebShellUpdater, patcherConfig.releaseHash, serverUrl, webContext]);
 
   const handleUpsertLocalSnapshot = useCallback(
     async (updater: (prev: OfflineSnapshot) => OfflineSnapshot) => {
@@ -473,6 +489,8 @@ function KartPilotRootContent({ webContext }: AppProps) {
       await persistPrefs({ ...prefs, notificationsEnabled: enabled });
       if (enabled) {
         await syncLocalNotifications(statements, cards);
+      } else {
+        await cancelDueReminders();
       }
     },
     [cards, persistPrefs, prefs, statements],
@@ -495,23 +513,17 @@ function KartPilotRootContent({ webContext }: AppProps) {
   );
 
   const handleCheckUpdateNow = useCallback(async (): Promise<string> => {
-    if (PatcherBridge.isNativeAvailable()) {
-      const result = await PatcherBridge.checkAndApplyUpdate(true);
-      if (result.updated) {
-        return `v${result.version} (#${result.buildNumber}) uygulandı!`;
-      }
-      return `Güncel sürümdesiniz: v${result.version} (#${result.buildNumber}).`;
-    }
-    const manifest = await watcherRef.current?.checkNow("manual");
-    const result = await PatcherBridge.checkAndApplyUpdate(true);
-    if (result.updated) {
-      return `v${result.version} (#${result.buildNumber}) uygulandı!`;
-    }
-    if (manifest) {
-      return `Güncel sürümdesiniz: v${manifest.version} (#${manifest.buildNumber}).`;
-    }
-    return "Sunucuda yeni güncelleme bulunamadı.";
-  }, []);
+    return runManualUpdateCheck({
+      isNativeAvailable: PatcherBridge.isNativeAvailable(),
+      hasWebShellUpdater,
+      checkAndApplyUpdate: (force = true) =>
+        PatcherBridge.checkAndApplyUpdate(force),
+      watcherCheckNow: () =>
+        watcherRef.current
+          ? watcherRef.current.checkNow("manual")
+          : Promise.resolve(null),
+    });
+  }, [hasWebShellUpdater]);
 
   const handleUnlockBiometrics = async () => {
     try {

@@ -184,7 +184,11 @@ public final class AppleVisionOCRModule: Module {
     w: Double,
     h: Double
   ) throws -> String {
-    guard width > 0, height > 0, w > 0, h > 0 else {
+    guard width > 0,
+          height > 0,
+          x.isFinite && y.isFinite && w.isFinite && h.isFinite,
+          w > 0,
+          h > 0 else {
       throw AppleVisionOCRError.invalidCropBounds
     }
 

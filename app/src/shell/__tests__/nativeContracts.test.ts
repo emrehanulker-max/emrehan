@@ -302,6 +302,16 @@ public class AppDelegate: ExpoAppDelegate {
     expect(modelsSrc).toContain("validateVersion");
     expect(patcherSrc).toContain("UpdateManifest.validateVersion(");
 
+    // Final Review Fix Wave regressions: JSI Void return, finite crop bounds, isolated release directories, and CocoaPods git source
+    expect(patcherSrc).toMatch(
+      /Function\("openServerConfigOverlay"\)\s*\{\s*\(\)\s*->\s*Void\s+in[\s\S]*?_ = Task\s*\{/,
+    );
+    expect(patcherSrc).toContain(
+      String.raw`"\(safeVersion)-b\(buildNumber)-\(releaseHash.prefix(8))"`,
+    );
+    expect(patcherSrc).toContain("previousState.releaseHash != manifest.releaseHash");
+    expect(visionSrc).toContain("x.isFinite && y.isFinite && w.isFinite && h.isFinite");
+
     // Apple Vision OCR contracts
     expect(visionSrc).toContain('Name("AppleVisionOCR")');
     expect(visionSrc).toContain("VNRecognizeTextRequest");
@@ -327,6 +337,10 @@ public class AppDelegate: ExpoAppDelegate {
     const visionPodspec = readUtf8(visionPodspecPath);
     expect(patcherPodspec).toContain("s.platform = :ios");
     expect(visionPodspec).toContain("s.platform = :ios");
+    expect(patcherPodspec).toMatch(/s\.source\s*=\s*\{\s*:git\s*=>\s*''\s*\}/);
+    expect(visionPodspec).toMatch(/s\.source\s*=\s*\{\s*:git\s*=>\s*''\s*\}/);
+    expect(patcherPodspec).not.toContain(":path =>");
+    expect(visionPodspec).not.toContain(":path =>");
     expect(patcherPodspec.toLowerCase()).not.toContain("android");
     expect(visionPodspec.toLowerCase()).not.toContain("android");
 

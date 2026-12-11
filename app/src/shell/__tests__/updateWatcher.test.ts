@@ -1,6 +1,13 @@
+import fs from "node:fs";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UpdateManifest } from "../../domain/types";
-import { UpdateWatcher, type WebSocketLike } from "../UpdateWatcher";
+import {
+  UpdateWatcher,
+  runManualUpdateCheck,
+  shouldStartAppUpdateWatcher,
+  type WebSocketLike,
+} from "../UpdateWatcher";
 import { PatcherBridge } from "../PatcherBridge";
 
 function makeManifest(version: string, buildNumber: number, releaseHash: string): UpdateManifest {
@@ -383,5 +390,68 @@ describe("Task 7 UpdateWatcher & PatcherBridge", () => {
 
     watcher.stop();
     expect(sockets[1].closed).toBe(true);
+  });
+
+  it("test_skips_duplicate_watcher_and_double_manual_check_inside_web_shell", async () => {
+    const onRequestUpdateCheck = vi.fn(async () => ({
+      updated: false,
+      version: "1.0.2",
+      buildNumber: 3,
+      downloadedFiles: 0,
+      skippedFiles: 2,
+    }));
+
+    expect(shouldStartAppUpdateWatcher({ onRequestUpdateCheck })).toBe(false);
+    expect(shouldStartAppUpdateWatcher(null)).toBe(true);
+    expect(shouldStartAppUpdateWatcher({})).toBe(true);
+
+    PatcherBridge.registerWebShellContext({
+      serverUrl: "http://192.168.1.44:8420",
+      authToken: "tok-shell",
+      currentVersion: "1.0.2",
+      buildNumber: 3,
+      onRequestUpdateCheck,
+    });
+
+    const watcherCheckNow = vi.fn(async () => makeManifest("1.0.2", 3, "d".repeat(64)));
+    const webShellMsg = await runManualUpdateCheck({
+      isNativeAvailable: PatcherBridge.isNativeAvailable(),
+      hasWebShellUpdater: !shouldStartAppUpdateWatcher({ onRequestUpdateCheck }),
+      checkAndApplyUpdate: (force) => PatcherBridge.checkAndApplyUpdate(force),
+      watcherCheckNow,
+    });
+
+    expect(onRequestUpdateCheck).toHaveBeenCalledTimes(1);
+    expect(onRequestUpdateCheck).toHaveBeenCalledWith(true);
+    expect(watcherCheckNow).not.toHaveBeenCalled();
+    expect(webShellMsg).toContain("v1.0.2 (#3)");
+
+    // Standalone web (without web-shell context) performs a single watcher check without duplicate bridge call
+    PatcherBridge.registerWebShellContext(null);
+    const checkBridgeSpy = vi.fn(async () => ({
+      updated: false,
+      version: "1.0.2",
+      buildNumber: 3,
+      downloadedFiles: 0,
+      skippedFiles: 0,
+    }));
+    const standaloneMsg = await runManualUpdateCheck({
+      isNativeAvailable: false,
+      hasWebShellUpdater: false,
+      checkAndApplyUpdate: checkBridgeSpy,
+      watcherCheckNow,
+    });
+    expect(watcherCheckNow).toHaveBeenCalledTimes(1);
+    expect(checkBridgeSpy).not.toHaveBeenCalled();
+    expect(standaloneMsg).toContain("v1.0.2 (#3)");
+
+    // Pin App.tsx wiring so web-shell never instantiates a second UpdateWatcher
+    const appSrc = fs.readFileSync(
+      path.resolve(__dirname, "..", "..", "App.tsx"),
+      "utf8",
+    );
+    expect(appSrc).toContain("Boolean(webContext?.onRequestUpdateCheck)");
+    expect(appSrc).toContain("shouldStartAppUpdateWatcher");
+    expect(appSrc).toContain("runManualUpdateCheck");
   });
 });

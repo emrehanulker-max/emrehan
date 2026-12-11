@@ -226,6 +226,73 @@ async function resolveNotificationsAdapter(
   };
 }
 
+export type NotificationsCancelAdapter = Pick<
+  ExpoNotificationsAdapter,
+  "getAllScheduledNotificationsAsync" | "cancelScheduledNotificationAsync"
+>;
+
+export interface CancelDueRemindersOptions {
+  platformOS?: string;
+  notificationsModule?: NotificationsCancelAdapter;
+}
+
+async function cancelScheduledDueReminders(
+  notifications: NotificationsCancelAdapter,
+): Promise<number> {
+  const existing = await notifications.getAllScheduledNotificationsAsync();
+  let canceled = 0;
+  for (const req of existing) {
+    if (req.identifier.startsWith(REMINDER_PREFIX)) {
+      await notifications.cancelScheduledNotificationAsync(req.identifier);
+      canceled += 1;
+    }
+  }
+  return canceled;
+}
+
+function isNotificationsCancelAdapter(
+  value: unknown,
+): value is NotificationsCancelAdapter {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as NotificationsCancelAdapter)
+      .getAllScheduledNotificationsAsync === "function" &&
+    typeof (value as NotificationsCancelAdapter)
+      .cancelScheduledNotificationAsync === "function"
+  );
+}
+
+/**
+ * Cancel all scheduled KartPilot due-date reminders (`kartpilot-due-*`)
+ * without prompting for notification permissions (graceful no-op on Web).
+ */
+export async function cancelDueReminders(
+  adapterOrOptions?:
+    | ExpoNotificationsAdapter
+    | NotificationsCancelAdapter
+    | CancelDueRemindersOptions,
+): Promise<number> {
+  const explicitAdapter = isNotificationsCancelAdapter(adapterOrOptions)
+    ? adapterOrOptions
+    : adapterOrOptions?.notificationsModule;
+  const explicitPlatform = isNotificationsCancelAdapter(adapterOrOptions)
+    ? "ios"
+    : adapterOrOptions?.platformOS;
+
+  const platform = detectRuntimePlatform(explicitPlatform);
+  if (platform !== "ios") {
+    return 0;
+  }
+
+  try {
+    const notifications = explicitAdapter ?? (await resolveNotificationsAdapter());
+    return await cancelScheduledDueReminders(notifications);
+  } catch {
+    return 0;
+  }
+}
+
 /**
  * Synchronize device-local iOS due-date reminders via `expo-notifications`,
  * gracefully no-oping on Web or non-iOS environments.
@@ -263,14 +330,7 @@ export async function syncLocalNotifications(
     };
   }
 
-  const existing = await notifications.getAllScheduledNotificationsAsync();
-  let canceled = 0;
-  for (const req of existing) {
-    if (req.identifier.startsWith(REMINDER_PREFIX)) {
-      await notifications.cancelScheduledNotificationAsync(req.identifier);
-      canceled += 1;
-    }
-  }
+  const canceled = await cancelScheduledDueReminders(notifications);
 
   for (const item of items) {
     await notifications.scheduleNotificationAsync({

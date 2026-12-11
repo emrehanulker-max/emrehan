@@ -520,8 +520,6 @@ async function runE2e() {
         serverUrl,
         "--secret",
         publishSecret,
-        "--app-token",
-        appToken,
         "--skip-build",
         "--bump",
         "patch",

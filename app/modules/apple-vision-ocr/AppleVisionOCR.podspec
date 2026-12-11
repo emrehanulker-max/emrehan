@@ -6,7 +6,7 @@ Pod::Spec.new do |s|
   s.homepage         = 'https://github.com/kartpilot/kartpilot'
   s.license          = 'MIT'
   s.author           = 'KartPilot'
-  s.source           = { :path => '.' }
+  s.source           = { :git => '' }
 
   s.platform = :ios, '15.1'
   s.swift_version    = '5.9'

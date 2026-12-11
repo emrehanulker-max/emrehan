@@ -20,7 +20,7 @@ function inferDefaultServerUrl(): string {
     /^https?:$/i.test(window.location.protocol)
   ) {
     const { hostname, port, protocol, origin } = window.location;
-    if (port === "8420") {
+    if (port === "8420" || (protocol === "https:" && !port)) {
       return normalizeUrl(origin);
     }
     if (hostname && hostname !== "localhost" && hostname !== "127.0.0.1") {

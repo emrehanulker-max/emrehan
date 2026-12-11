@@ -637,11 +637,12 @@ export class WebPatcherEngine {
         const validated = validateWebManifest(cached);
         const allPresent = await this.hasAllWebBlobs(validated);
         if (allPresent) {
-          this.activeManifest = validated;
           await this.executeHotSwap(validated);
+          this.activeManifest = validated;
           mountedCached = true;
         }
       } catch {
+        this.activeManifest = null;
         mountedCached = false;
       }
     }
@@ -968,10 +969,6 @@ export class WebPatcherEngine {
         });
       }
 
-      // Commit active manifest ONLY after every file has passed SHA-256 check
-      await this.store.setActiveManifest(validated);
-      this.activeManifest = validated;
-
       // Display 100% completion banner and hold for exact 2000ms before zero-F5 swap
       this.overlay.render({
         phase: "completed",
@@ -992,8 +989,13 @@ export class WebPatcherEngine {
 
       await delay(this.completionHoldMs);
 
-      this.overlay.beginFadeOut();
       await this.executeHotSwap(validated);
+
+      // Commit active manifest ONLY after every file has passed SHA-256 check AND hot-swap mount succeeded
+      await this.store.setActiveManifest(validated);
+      this.activeManifest = validated;
+
+      this.overlay.beginFadeOut();
       this.scheduleOverlayHideAfterFadeOut();
 
       return {

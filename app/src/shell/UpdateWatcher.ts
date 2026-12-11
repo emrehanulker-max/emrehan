@@ -1,5 +1,6 @@
 import type { UpdateManifest } from "../domain/types";
 import type { FetchLike } from "../services/apiClient";
+import type { UpdateApplyResult, WebShellBridgeContext } from "./PatcherBridge";
 
 export type UpdateCheckReason = "poll" | "ws" | "resume" | "manual";
 
@@ -447,4 +448,38 @@ export class UpdateWatcher {
   private emitStatus(): void {
     this.onStatusChange?.(this.getStatus());
   }
+}
+
+export function shouldStartAppUpdateWatcher(
+  webContext?: Pick<WebShellBridgeContext, "onRequestUpdateCheck"> | null,
+): boolean {
+  return !Boolean(webContext?.onRequestUpdateCheck);
+}
+
+export interface ManualUpdateCheckParams {
+  isNativeAvailable: boolean;
+  hasWebShellUpdater: boolean;
+  checkAndApplyUpdate: (force?: boolean) => Promise<UpdateApplyResult>;
+  watcherCheckNow?: () => Promise<UpdateManifest | null>;
+}
+
+export async function runManualUpdateCheck(
+  params: ManualUpdateCheckParams,
+): Promise<string> {
+  if (params.isNativeAvailable || params.hasWebShellUpdater) {
+    const result = await params.checkAndApplyUpdate(true);
+    if (result.updated) {
+      return `v${result.version} (#${result.buildNumber}) uygulandı!`;
+    }
+    if (result.buildNumber > 0 || result.version !== "0.0.0") {
+      return `Güncel sürümdesiniz: v${result.version} (#${result.buildNumber}).`;
+    }
+    return "Sunucuda yeni güncelleme bulunamadı.";
+  }
+
+  const manifest = await params.watcherCheckNow?.();
+  if (manifest) {
+    return `Güncel sürümdesiniz: v${manifest.version} (#${manifest.buildNumber}).`;
+  }
+  return "Sunucuda yeni güncelleme bulunamadı.";
 }

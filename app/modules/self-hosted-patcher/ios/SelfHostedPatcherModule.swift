@@ -149,26 +149,60 @@ public final class SelfHostedPatcherStorage: NSObject {
     try ensureDirectoryExcludedFromBackup(root)
   }
 
-  public static func bundleURL(forVersion version: String, entryRelativePath: String) -> URL? {
+  public static func releaseDirectoryKey(
+    version: String,
+    buildNumber: Int?,
+    releaseHash: String?
+  ) throws -> String {
+    let safeVersion = try UpdateManifest.validateVersion(version)
+    if let buildNumber,
+       let releaseHash,
+       UpdateManifest.isValidSha256Hex(releaseHash) {
+      let candidate = "\(safeVersion)-b\(buildNumber)-\(releaseHash.prefix(8))"
+      return try UpdateManifest.validateVersion(candidate)
+    }
+    return safeVersion
+  }
+
+  public static func bundleURL(
+    forVersion version: String,
+    buildNumber: Int? = nil,
+    releaseHash: String? = nil,
+    entryRelativePath: String
+  ) -> URL? {
     guard let releasesRoot = try? releasesDirectoryURL(),
           let safeVersion = try? UpdateManifest.validateVersion(version),
           let safeRelative = try? UpdateManifest.validateRelativePath(entryRelativePath, field: "entryBundleRelativePath") else {
       return nil
     }
-    let versionDir = releasesRoot.appendingPathComponent(safeVersion, isDirectory: true)
+    var candidateKeys: [String] = []
+    if let uniqueKey = try? releaseDirectoryKey(
+      version: safeVersion,
+      buildNumber: buildNumber,
+      releaseHash: releaseHash
+    ) {
+      candidateKeys.append(uniqueKey)
+    }
+    if !candidateKeys.contains(safeVersion) {
+      candidateKeys.append(safeVersion)
+    }
+
     let releasesPrefix = releasesRoot.standardizedFileURL.path
-    guard versionDir.standardizedFileURL.path.hasPrefix(releasesPrefix + "/") else {
-      return nil
+    for key in candidateKeys {
+      let releaseDir = releasesRoot.appendingPathComponent(key, isDirectory: true)
+      let releasePrefix = releaseDir.standardizedFileURL.path
+      guard releasePrefix.hasPrefix(releasesPrefix + "/") else {
+        continue
+      }
+      let candidate = releaseDir.appendingPathComponent(safeRelative, isDirectory: false).standardizedFileURL
+      guard candidate.path.hasPrefix(releasePrefix + "/") else {
+        continue
+      }
+      if FileManager.default.fileExists(atPath: candidate.path) {
+        return candidate
+      }
     }
-    let candidate = versionDir.appendingPathComponent(safeRelative, isDirectory: false).standardizedFileURL
-    let versionPrefix = versionDir.standardizedFileURL.path
-    guard candidate.path.hasPrefix(versionPrefix + "/") else {
-      return nil
-    }
-    guard FileManager.default.fileExists(atPath: candidate.path) else {
-      return nil
-    }
-    return candidate
+    return nil
   }
 
   public static func stageAndActivateRelease(
@@ -212,25 +246,36 @@ public final class SelfHostedPatcherStorage: NSObject {
     }
 
     let safeVersion = try UpdateManifest.validateVersion(manifest.version)
-    let targetVersionDir = releasesDir.appendingPathComponent(safeVersion, isDirectory: true)
-    guard targetVersionDir.standardizedFileURL.path.hasPrefix(releasesDir.standardizedFileURL.path + "/") else {
-      throw PatcherError.invalidManifest("Geçersiz sürüm dizini: \(safeVersion)")
+    let releaseKey = try releaseDirectoryKey(
+      version: safeVersion,
+      buildNumber: manifest.buildNumber,
+      releaseHash: manifest.releaseHash
+    )
+    let targetReleaseDir = releasesDir.appendingPathComponent(releaseKey, isDirectory: true)
+    guard targetReleaseDir.standardizedFileURL.path.hasPrefix(releasesDir.standardizedFileURL.path + "/") else {
+      throw PatcherError.invalidManifest("Geçersiz sürüm dizini: \(releaseKey)")
     }
-    if fm.fileExists(atPath: targetVersionDir.path) {
-      _ = try fm.replaceItemAt(targetVersionDir, withItemAt: stagingDir)
+    if fm.fileExists(atPath: targetReleaseDir.path) {
+      _ = try fm.replaceItemAt(targetReleaseDir, withItemAt: stagingDir)
     } else {
-      try fm.moveItem(at: stagingDir, to: targetVersionDir)
+      try fm.moveItem(at: stagingDir, to: targetReleaseDir)
     }
 
     try ensureDirectoryExcludedFromBackup(root)
 
     let previousState = readActiveState()
     var nextState = previousState
-    if let existingVersion = previousState.currentVersion, existingVersion != safeVersion {
-      nextState.previousVersion = existingVersion
-      nextState.previousBuildNumber = previousState.buildNumber
-      nextState.previousReleaseHash = previousState.releaseHash
-      nextState.previousEntryBundleRelativePath = previousState.entryBundleRelativePath
+    if let existingVersion = previousState.currentVersion {
+      let isDifferentRelease =
+        existingVersion != safeVersion ||
+        previousState.buildNumber != manifest.buildNumber ||
+        previousState.releaseHash != manifest.releaseHash
+      if isDifferentRelease {
+        nextState.previousVersion = existingVersion
+        nextState.previousBuildNumber = previousState.buildNumber
+        nextState.previousReleaseHash = previousState.releaseHash
+        nextState.previousEntryBundleRelativePath = previousState.entryBundleRelativePath
+      }
     }
     nextState.currentVersion = safeVersion
     nextState.buildNumber = manifest.buildNumber
@@ -248,7 +293,12 @@ public final class SelfHostedPatcherStorage: NSObject {
 
     try writeActiveState(nextState)
 
-    guard let activatedURL = bundleURL(forVersion: safeVersion, entryRelativePath: iosManifest.entryBundle) else {
+    guard let activatedURL = bundleURL(
+      forVersion: safeVersion,
+      buildNumber: manifest.buildNumber,
+      releaseHash: manifest.releaseHash,
+      entryRelativePath: iosManifest.entryBundle
+    ) else {
       throw PatcherError.storageUnavailable("Etkin paket dosyası doğrulanamadı")
     }
     return activatedURL
@@ -277,20 +327,30 @@ public final class SelfHostedPatcherStorage: NSObject {
       } else {
         state.pendingBoot = pending
         try? writeActiveState(state)
-        armBootWatchdogLocked(expectedVersion: pending.version)
+        armBootWatchdogLocked(expectedVersion: pending.version, expectedReleaseHash: pending.releaseHash)
       }
     }
 
     if let version = state.currentVersion,
        let relativePath = state.entryBundleRelativePath,
-       let liveURL = bundleURL(forVersion: version, entryRelativePath: relativePath) {
+       let liveURL = bundleURL(
+         forVersion: version,
+         buildNumber: state.buildNumber,
+         releaseHash: state.releaseHash,
+         entryRelativePath: relativePath
+       ) {
       RCTReloadCommandSetBundleURL(liveURL)
       return liveURL
     }
 
     if let fallbackVersion = state.previousVersion,
        let fallbackRelativePath = state.previousEntryBundleRelativePath,
-       let fallbackURL = bundleURL(forVersion: fallbackVersion, entryRelativePath: fallbackRelativePath) {
+       let fallbackURL = bundleURL(
+         forVersion: fallbackVersion,
+         buildNumber: state.previousBuildNumber,
+         releaseHash: state.previousReleaseHash,
+         entryRelativePath: fallbackRelativePath
+       ) {
       state = applyRollbackMutation(
         to: state,
         badVersion: state.currentVersion,
@@ -347,7 +407,12 @@ public final class SelfHostedPatcherStorage: NSObject {
     let nextBundleURL: URL?
     if let prevVersion = reverted.currentVersion,
        let prevEntry = reverted.entryBundleRelativePath {
-      nextBundleURL = bundleURL(forVersion: prevVersion, entryRelativePath: prevEntry)
+      nextBundleURL = bundleURL(
+        forVersion: prevVersion,
+        buildNumber: reverted.buildNumber,
+        releaseHash: reverted.releaseHash,
+        entryRelativePath: prevEntry
+      )
     } else {
       nextBundleURL = Bundle.main.url(forResource: "main", withExtension: "jsbundle")
     }
@@ -406,15 +471,17 @@ public final class SelfHostedPatcherStorage: NSObject {
     watchdogWorkItem = nil
   }
 
-  private static func armBootWatchdogLocked(expectedVersion: String) {
+  private static func armBootWatchdogLocked(expectedVersion: String, expectedReleaseHash: String) {
     cancelWatchdogTimerLocked()
     let item = DispatchWorkItem {
       stateLock.lock()
       let current = readActiveState()
-      let stillPendingSameVersion = current.pendingBoot?.version == expectedVersion
+      let stillPendingSameRelease =
+        current.pendingBoot?.version == expectedVersion &&
+        current.pendingBoot?.releaseHash == expectedReleaseHash
       stateLock.unlock()
 
-      guard stillPendingSameVersion else {
+      guard stillPendingSameRelease else {
         return
       }
       // Boot did not confirm health within 5.0 seconds: reload once so resolveActiveBundleURL() triggers strike #2 rollback.
@@ -915,7 +982,12 @@ public final class SelfHostedPatcherCoordinator {
     let isAlreadyActive =
       active.currentVersion == manifest.version &&
       active.releaseHash == manifest.releaseHash &&
-      SelfHostedPatcherStorage.bundleURL(forVersion: manifest.version, entryRelativePath: iosManifest.entryBundle) != nil
+      SelfHostedPatcherStorage.bundleURL(
+        forVersion: manifest.version,
+        buildNumber: manifest.buildNumber,
+        releaseHash: manifest.releaseHash,
+        entryRelativePath: iosManifest.entryBundle
+      ) != nil
 
     let isKnownBrokenRollback: Bool
     if let rolledHash = active.rolledBackReleaseHash, !rolledHash.isEmpty {
@@ -1284,8 +1356,8 @@ public final class SelfHostedPatcherModule: Module {
       return SelfHostedPatcherStorage.rollbackToPrevious()
     }
 
-    Function("openServerConfigOverlay") { () in
-      Task { @MainActor in
+    Function("openServerConfigOverlay") { () -> Void in
+      _ = Task { @MainActor in
         SelfHostedPatcherCoordinator.shared.openServerConfigOverlay()
       }
     }

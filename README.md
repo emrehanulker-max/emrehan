@@ -88,7 +88,7 @@ Sunucu ilk kez açıldığında `data/secrets.json` dosyasını otomatik üretir
 
 ## 4. Tek Seferlik İmzasız `.ipa` Derlemesi ve iPhone'a Sideload
 
-Native iOS kabuğu (`Expo 52` + Swift `SelfHostedPatcherModule` + `AppleVisionOcrModule`) yalnızca bir kez `.ipa` olarak kurulur; sonraki tüm arayüz/özellik güncellemeleri canlı güncelleme sistemi üzerinden doğrudan Pi 4'ten iner.
+Native iOS kabuğu (`Expo 52` + Swift `SelfHostedPatcherModule` + `AppleVisionOCRModule`) yalnızca bir kez `.ipa` olarak kurulur; sonraki tüm arayüz/özellik güncellemeleri canlı güncelleme sistemi üzerinden doğrudan Pi 4'ten iner.
 
 1. GitHub Actions üzerinde [`.github/workflows/build-ios-ipa.yml`](.github/workflows/build-ios-ipa.yml) iş akışını manuel (`workflow_dispatch`) veya `v*` etiketiyle çalıştırın.
    - İsteğe bağlı `default_server_url` girişine Pi 4 adresinizi (ör. `http://raspberrypi.local:8420`) verebilirsiniz (uygulama içinden her zaman değiştirilebilir).

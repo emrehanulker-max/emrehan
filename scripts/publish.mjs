@@ -430,19 +430,26 @@ function collectManifestHashes(manifest) {
   return hashes;
 }
 
-async function fetchActiveManifest({ serverUrl, appToken, dryRun }) {
-  if (!appToken) {
+async function fetchActiveManifest({ serverUrl, appToken, publishSecret, dryRun }) {
+  if (!appToken && !publishSecret) {
     return null;
   }
   const url = `${serverUrl}/updates/manifest.json?t=${Date.now()}`;
+  const headers = {
+    Accept: "application/json",
+    "Cache-Control": "no-store, no-cache",
+  };
+  if (publishSecret) {
+    headers["X-Publish-Secret"] = publishSecret;
+  }
+  if (appToken) {
+    headers["X-Auth-Token"] = appToken;
+  }
   let response;
   try {
     response = await fetch(url, {
       method: "GET",
-      headers: {
-        Accept: "application/json",
-        "X-Auth-Token": appToken,
-      },
+      headers,
     });
   } catch (err) {
     if (dryRun) {
@@ -464,8 +471,9 @@ async function fetchActiveManifest({ serverUrl, appToken, dryRun }) {
     return null;
   }
   if (response.status === 401 || response.status === 403) {
+    const authHint = publishSecret ? "Publish secret / app token" : "App token";
     throw new Error(
-      `App token rejected by ${serverUrl}/updates/manifest.json (HTTP ${response.status})`,
+      `${authHint} rejected by ${serverUrl}/updates/manifest.json (HTTP ${response.status})`,
     );
   }
   if (!response.ok) {
@@ -593,6 +601,7 @@ export async function publishRelease(rawOptions = {}) {
   const activeManifest = await fetchActiveManifest({
     serverUrl,
     appToken,
+    publishSecret,
     dryRun,
   });
   const knownServerHashes = collectManifestHashes(activeManifest);

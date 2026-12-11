@@ -24,6 +24,7 @@ import {
 } from "../../services/offlineStore";
 import {
   buildDueReminderSchedule,
+  cancelDueReminders,
   syncLocalNotifications,
 } from "../../services/notifications";
 
@@ -898,6 +899,83 @@ describe("KartPilot Domain Engine & Offline Services", () => {
     expect(canceledIds).toEqual(["kartpilot-due-old-d1"]);
     expect(iosRes.scheduled).toBe(5);
     expect(scheduledCalls).toHaveLength(5);
+
+    // Disabling reminders cancels ONLY kartpilot-due-* without requesting permissions, and leaves unrelated ones alone
+    const getPermsMock = vi.fn(async () => ({ status: "denied" }));
+    const reqPermsMock = vi.fn(async () => ({ status: "denied" }));
+    const disableCanceledIds: string[] = [];
+    const canceledCount = await cancelDueReminders({
+      getPermissionsAsync: getPermsMock,
+      requestPermissionsAsync: reqPermsMock,
+      getAllScheduledNotificationsAsync: async () => [
+        { identifier: "kartpilot-due-stmt1-d3" },
+        { identifier: "kartpilot-due-stmt1-d0" },
+        { identifier: "unrelated-reminder" },
+        { identifier: "bank-promo-alert" },
+      ],
+      cancelScheduledNotificationAsync: async (id) => {
+        disableCanceledIds.push(id);
+      },
+      scheduleNotificationAsync: async () => "unused",
+    });
+    expect(canceledCount).toBe(2);
+    expect(disableCanceledIds).toEqual([
+      "kartpilot-due-stmt1-d3",
+      "kartpilot-due-stmt1-d0",
+    ]);
+    expect(getPermsMock).not.toHaveBeenCalled();
+    expect(reqPermsMock).not.toHaveBeenCalled();
+
+    // Web platform gracefully no-ops cancelDueReminders
+    expect(
+      await cancelDueReminders({
+        platformOS: "web",
+        notificationsModule: {
+          getAllScheduledNotificationsAsync: async () => [
+            { identifier: "kartpilot-due-stmt1-d3" },
+          ],
+          cancelScheduledNotificationAsync: async () => {
+            throw new Error("must not run on web");
+          },
+        },
+      }),
+    ).toBe(0);
+  });
+
+  it("test_concurrent_offline_enqueues_are_serialized_without_lost_writes", async () => {
+    const rawMap = new Map<string, string>();
+    const asyncDelayedStorage = {
+      async getItem(key: string): Promise<string | null> {
+        await new Promise((resolve) => setTimeout(resolve, 4));
+        return rawMap.get(key) ?? null;
+      },
+      async setItem(key: string, value: string): Promise<void> {
+        await new Promise((resolve) => setTimeout(resolve, 4));
+        rawMap.set(key, value);
+      },
+      async removeItem(key: string): Promise<void> {
+        rawMap.delete(key);
+      },
+    };
+    const store = new OfflineSyncStore(asyncDelayedStorage);
+
+    const results = await Promise.all([
+      store.enqueueMutation("upsert_card", { id: "card-1" }, "mut-1"),
+      store.enqueueMutation("upsert_card", { id: "card-2" }, "mut-2"),
+      store.enqueueMutation("record_payment", { id: "pay-3" }, "mut-3"),
+    ]);
+
+    expect(results.map((r) => r.client_mutation_id)).toEqual([
+      "mut-1",
+      "mut-2",
+      "mut-3",
+    ]);
+    const queued = await store.getPendingMutations();
+    expect(queued.map((q) => q.client_mutation_id)).toEqual([
+      "mut-1",
+      "mut-2",
+      "mut-3",
+    ]);
   });
 
   it("test_validation_invariants_and_api_client_timeout_multipart", async () => {

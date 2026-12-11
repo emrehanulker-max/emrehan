@@ -166,6 +166,16 @@ export class OfflineSyncStore {
   private readonly snapshotKey: string;
   private readonly queueKey: string;
   private inFlightFlush: Promise<FlushQueueResult> | null = null;
+  private queueWriteChain: Promise<void> = Promise.resolve();
+
+  private withQueueWriteLock<T>(op: () => Promise<T>): Promise<T> {
+    const run = this.queueWriteChain.then(op, op);
+    this.queueWriteChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
 
   constructor(
     storage: KeyValueStorage = createDefaultStorage(),
@@ -257,10 +267,12 @@ export class OfflineSyncStore {
       payload,
       created_at: new Date().toISOString(),
     };
-    const queue = await this.getPendingMutations();
-    queue.push(mutation);
-    await this.storage.setItem(this.queueKey, JSON.stringify(queue));
-    return mutation;
+    return this.withQueueWriteLock(async () => {
+      const queue = await this.getPendingMutations();
+      queue.push(mutation);
+      await this.storage.setItem(this.queueKey, JSON.stringify(queue));
+      return mutation;
+    });
   }
 
   async flushQueue(
@@ -330,12 +342,15 @@ export class OfflineSyncStore {
       }
     }
 
-    // Re-read queue so mutations enqueued while syncMutations was in flight are preserved
-    const latestQueue = await this.getPendingMutations();
-    const remaining = latestQueue.filter(
-      (item) => !settledIds.has(item.client_mutation_id),
-    );
-    await this.storage.setItem(this.queueKey, JSON.stringify(remaining));
+    const remaining = await this.withQueueWriteLock(async () => {
+      // Re-read queue so mutations enqueued while syncMutations was in flight are preserved
+      const latestQueue = await this.getPendingMutations();
+      const nextRemaining = latestQueue.filter(
+        (item) => !settledIds.has(item.client_mutation_id),
+      );
+      await this.storage.setItem(this.queueKey, JSON.stringify(nextRemaining));
+      return nextRemaining;
+    });
 
     const updatedSnapshot = await this.updateFromServerSnapshot(
       response.snapshot,
@@ -353,11 +368,11 @@ export class OfflineSyncStore {
   }
 
   async clearQueue(): Promise<void> {
-    await this.storage.removeItem(this.queueKey);
+    await this.withQueueWriteLock(() => this.storage.removeItem(this.queueKey));
   }
 
   async clearAll(): Promise<void> {
     await this.storage.removeItem(this.snapshotKey);
-    await this.storage.removeItem(this.queueKey);
+    await this.clearQueue();
   }
 }
