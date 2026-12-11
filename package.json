@@ -5,10 +5,11 @@
   "description": "KartPilot self-hosted credit card screenshot reader and payment planner for iOS and Web/PWA",
   "scripts": {
     "dev:server": "node -e \"const {spawnSync}=require('child_process'),p=process.platform==='win32'?'server/.venv/Scripts/python.exe':'server/.venv/bin/python';process.exit(spawnSync(p,['-m','uvicorn','app.main:create_app','--factory','--app-dir','server','--host','0.0.0.0','--port','8420','--reload',...process.argv.slice(1)],{stdio:'inherit'}).status??1)\"",
+    "dev:web-shell": "npm --prefix web-shell run dev",
     "publish": "node scripts/publish.mjs",
-    "test:server": "node -e \"const {spawnSync}=require('child_process'),p=process.platform==='win32'?'server/.venv/Scripts/pytest.exe':'server/.venv/bin/pytest';process.exit(spawnSync(p,['-c','server/pytest.ini','server/tests','-v',...process.argv.slice(1)],{stdio:'inherit'}).status??1)\"",
-    "test:app": "npm --prefix app test",
-    "test:web-shell": "npm --prefix web-shell test",
+    "test:server": "node -e \"const {spawnSync}=require('child_process'),p=process.platform==='win32'?'server/.venv/Scripts/pytest.exe':'server/.venv/bin/pytest';process.exit(spawnSync(p,['-c','server/pytest.ini','server/tests','-v','-W','error',...process.argv.slice(1)],{stdio:'inherit'}).status??1)\"",
+    "test:app": "npm --prefix app test && npm --prefix app run typecheck",
+    "test:web-shell": "npm --prefix web-shell test && npm --prefix web-shell run typecheck && npm --prefix web-shell run build",
     "test:e2e": "node scripts/verify-e2e.mjs",
     "test:all": "npm run test:server && npm run test:app && npm run test:web-shell && npm run test:e2e"
   }
