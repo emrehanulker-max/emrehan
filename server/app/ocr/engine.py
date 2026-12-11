@@ -3,7 +3,10 @@ from __future__ import annotations
 import threading
 from typing import Any
 
-from rapidocr_onnxruntime import RapidOCR
+try:
+    from rapidocr_onnxruntime import RapidOCR
+except ImportError:  # Python 3.13+ (e.g. Raspberry Pi OS Trixie ARM64) uses rapidocr v2/v3
+    from rapidocr import RapidOCR  # type: ignore[no-redef]
 
 from app.ocr.bank_profiles import OcrTextBlock
 from app.ocr.preprocessor import preprocess_screenshot
@@ -33,13 +36,13 @@ class RapidOcrEngine:
         ready_h, ready_w = prep.ocr_ready.shape[:2]
         model = self._get_model()
 
-        raw_results, _ = model(prep.ocr_ready)
+        output = model(prep.ocr_ready)
+        items = _normalize_rapidocr_output(output)
         blocks: list[OcrTextBlock] = []
-        if not raw_results:
+        if not items:
             return blocks, prep.is_dark_theme
 
-        for item in raw_results:
-            box_points, text_raw, score = _unpack_rapidocr_item(item)
+        for box_points, text_raw, score in items:
             text = str(text_raw).strip()
             if not text:
                 continue
@@ -75,6 +78,27 @@ def _unpack_rapidocr_item(item: Any) -> tuple[list[Any], str, float]:
     text = str(item[1])
     score = float(item[2])
     return box_points, text, score
+
+
+def _normalize_rapidocr_output(output: Any) -> list[tuple[Any, str, float]]:
+    """Support both legacy `rapidocr_onnxruntime` tuple output and `rapidocr` v2/v3 RapidOCROutput."""
+    if output is None:
+        return []
+    if isinstance(output, tuple):
+        raw_results = output[0] if len(output) > 0 else None
+        if not raw_results:
+            return []
+        return [_unpack_rapidocr_item(item) for item in raw_results]
+    boxes = getattr(output, "boxes", None)
+    txts = getattr(output, "txts", None)
+    scores = getattr(output, "scores", None)
+    if boxes is not None and txts is not None:
+        score_list = scores if scores is not None else [1.0] * len(txts)
+        return [
+            (box, str(txt), float(score))
+            for box, txt, score in zip(boxes, txts, score_list)
+        ]
+    return []
 
 
 _singleton_lock = threading.Lock()
