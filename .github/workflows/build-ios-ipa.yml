@@ -6,7 +6,7 @@ on:
       default_server_url:
         description: "Default Raspberry Pi 4 server URL (editable later inside the app)"
         required: false
-        default: "http://raspberrypi.local:8420"
+        default: "http://192.168.1.63:8420"
         type: string
   push:
     tags:
@@ -41,7 +41,7 @@ jobs:
         working-directory: app
         env:
           CI: "1"
-          KARTPILOT_DEFAULT_SERVER_URL: ${{ inputs.default_server_url || 'http://raspberrypi.local:8420' }}
+          KARTPILOT_DEFAULT_SERVER_URL: ${{ inputs.default_server_url || 'http://192.168.1.63:8420' }}
         run: npx expo prebuild --platform ios --clean --no-install
 
       - name: Install CocoaPods dependencies
