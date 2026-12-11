@@ -1,0 +1,92 @@
+name: Build Unsigned iOS Shell IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      default_server_url:
+        description: "Default Raspberry Pi 4 server URL (editable later inside the app)"
+        required: false
+        default: "http://raspberrypi.local:8420"
+        type: string
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-ios-ipa:
+    name: Build Unsigned KartPilot-Shell.ipa
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: "app/package-lock.json"
+
+      - name: Install app dependencies
+        run: npm --prefix app install
+
+      - name: Run TypeScript typecheck and unit tests
+        run: |
+          npm --prefix app run typecheck
+          npm --prefix app test
+
+      - name: Generate native iOS Xcode project via Expo prebuild
+        working-directory: app
+        env:
+          CI: "1"
+          KARTPILOT_DEFAULT_SERVER_URL: ${{ inputs.default_server_url || 'http://raspberrypi.local:8420' }}
+        run: npx expo prebuild --platform ios --clean
+
+      - name: Install CocoaPods dependencies
+        working-directory: app/ios
+        run: pod install
+
+      - name: Archive unsigned Release iOS app
+        run: |
+          set -euo pipefail
+          cd app/ios
+          WORKSPACE_PATH=$(find . -maxdepth 1 -name "*.xcworkspace" | head -n 1)
+          if [ -z "${WORKSPACE_PATH}" ]; then
+            echo "Missing Xcode workspace after pod install"
+            exit 1
+          fi
+          xcodebuild \
+            -workspace "${WORKSPACE_PATH}" \
+            -scheme KartPilot \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath "${RUNNER_TEMP}/KartPilot.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            archive
+
+      - name: Package Payload/KartPilot.app into unsigned .ipa
+        run: |
+          set -euo pipefail
+          APP_PATH="${RUNNER_TEMP}/KartPilot.xcarchive/Products/Applications/KartPilot.app"
+          if [ ! -d "${APP_PATH}" ]; then
+            echo "Missing KartPilot.app inside archive"
+            exit 1
+          fi
+          STAGE_DIR="${RUNNER_TEMP}/ipa-stage"
+          rm -rf "${STAGE_DIR}"
+          mkdir -p "${STAGE_DIR}/Payload"
+          cp -R "${APP_PATH}" "${STAGE_DIR}/Payload/KartPilot.app"
+          (cd "${STAGE_DIR}" && zip -r -y "${GITHUB_WORKSPACE}/KartPilot-Shell-unsigned.ipa" Payload)
+          ls -lh "${GITHUB_WORKSPACE}/KartPilot-Shell-unsigned.ipa"
+
+      - name: Upload unsigned iOS .ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: KartPilot-Shell-unsigned-ipa
+          path: KartPilot-Shell-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
