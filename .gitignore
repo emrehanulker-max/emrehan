@@ -1,0 +1,22 @@
+﻿# Dependencies & Virtual Envs
+node_modules/
+server/.venv/
+__pycache__/
+*.pyc
+
+# Runtime data & secrets
+server/data/
+.env
+.kartpilot-publish.json
+
+# Build artifacts
+dist/
+app/dist-ios/
+app/dist-web/
+app/.expo/
+app/ios/
+web-shell/dist/
+*.ipa
+
+# SDD Controller Workspace
+.superpowers/
