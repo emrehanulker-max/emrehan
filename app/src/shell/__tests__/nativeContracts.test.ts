@@ -348,7 +348,7 @@ public class AppDelegate: ExpoAppDelegate {
     const workflowSrc = readUtf8(workflowPath);
     expect(workflowSrc).toContain("workflow_dispatch");
     expect(workflowSrc).toContain("default_server_url");
-    expect(workflowSrc).toContain("macos-latest");
+    expect(workflowSrc).toMatch(/macos-(15-intel|latest|15|14)/);
     expect(workflowSrc).toContain("24");
     expect(workflowSrc).toContain("npm --prefix app install");
     expect(workflowSrc).toContain("expo prebuild --platform ios");

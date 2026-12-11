@@ -8,6 +8,16 @@ on:
         required: false
         default: "http://192.168.1.63:8420"
         type: string
+      runner:
+        description: "macOS runner label (macos-15-intel avoids arm64 queue delays)"
+        required: false
+        default: "macos-15-intel"
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-14
+          - macos-latest
   push:
     tags:
       - "v*"
@@ -15,7 +25,7 @@ on:
 jobs:
   build-ios-ipa:
     name: Build Unsigned KartPilot-Shell.ipa
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 45
 
     steps:
