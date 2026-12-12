@@ -101,6 +101,18 @@ function normalizeServerUrl(url: string): string {
   return url.trim().replace(/\/+$/, "");
 }
 
+function buildQueryString(
+  entries: ReadonlyArray<readonly [string, string | undefined]>,
+): string {
+  const parts: string[] = [];
+  for (const [key, val] of entries) {
+    if (val !== undefined && val !== "") {
+      parts.push(`${encodeURIComponent(key)}=${encodeURIComponent(val)}`);
+    }
+  }
+  return parts.join("&");
+}
+
 function isBlobLike(item: ScreenshotUploadItem): item is Blob {
   return typeof Blob !== "undefined" && item instanceof Blob;
 }
@@ -315,14 +327,10 @@ export class KartPilotApiClient {
     cardId?: string;
     periodKey?: string;
   }): Promise<Statement[]> {
-    const params = new URLSearchParams();
-    if (filters?.cardId) {
-      params.set("card_id", filters.cardId);
-    }
-    if (filters?.periodKey) {
-      params.set("period_key", filters.periodKey);
-    }
-    const qs = params.toString();
+    const qs = buildQueryString([
+      ["card_id", filters?.cardId],
+      ["period_key", filters?.periodKey],
+    ]);
     const data = await this.requestJson<{ statements: Statement[] }>(
       `/api/v1/statements${qs ? `?${qs}` : ""}`,
     );
@@ -360,14 +368,10 @@ export class KartPilotApiClient {
     cardId?: string;
     statementId?: string;
   }): Promise<Payment[]> {
-    const params = new URLSearchParams();
-    if (filters?.cardId) {
-      params.set("card_id", filters.cardId);
-    }
-    if (filters?.statementId) {
-      params.set("statement_id", filters.statementId);
-    }
-    const qs = params.toString();
+    const qs = buildQueryString([
+      ["card_id", filters?.cardId],
+      ["statement_id", filters?.statementId],
+    ]);
     const data = await this.requestJson<{ payments: Payment[] }>(
       `/api/v1/payments${qs ? `?${qs}` : ""}`,
     );

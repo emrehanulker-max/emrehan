@@ -97,26 +97,31 @@ function defaultAppStateListener(cb: (nextState: string) => void): () => void {
   if (!isReactNative) {
     return () => {};
   }
-  let cancelled = false;
-  let subscription: { remove?: () => void } | null = null;
-  void import("react-native")
-    .then((rn) => {
-      if (cancelled || !rn?.AppState?.addEventListener) {
-        return;
-      }
-      subscription = rn.AppState.addEventListener("change", (nextState: string) => {
-        cb(nextState);
-      });
-    })
-    .catch(() => {
-      // Safe fallback when react-native AppState is unavailable
+  // IMPORTANT: Never use dynamic ESM import on the `react-native` barrel here.
+  // Metro compiles dynamic import on CommonJS barrels via `importAll()`, which eagerly
+  // invokes every lazy getter in react-native/index.js — including removed `PushNotificationIOS`,
+  // crashing iOS at launch with `Invariant Violation: new NativeEventEmitter() requires a non-null argument`.
+  // Reading `.AppState` through CommonJS `require` accesses only the AppState getter.
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const rn = require("react-native") as {
+      AppState?: {
+        addEventListener?: (
+          type: "change",
+          listener: (nextState: string) => void,
+        ) => { remove?: () => void };
+      };
+    };
+    const subscription = rn?.AppState?.addEventListener?.("change", (nextState) => {
+      cb(nextState);
     });
-
-  return () => {
-    cancelled = true;
-    subscription?.remove?.();
-    subscription = null;
-  };
+    return () => {
+      subscription?.remove?.();
+    };
+  } catch {
+    // Safe fallback when react-native AppState is unavailable (e.g., Node/Web tests)
+    return () => {};
+  }
 }
 
 export class UpdateWatcher {

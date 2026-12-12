@@ -454,4 +454,45 @@ describe("Task 7 UpdateWatcher & PatcherBridge", () => {
     expect(appSrc).toContain("shouldStartAppUpdateWatcher");
     expect(appSrc).toContain("runManualUpdateCheck");
   });
+
+  it("test_never_dynamically_imports_react_native_barrel_which_crashes_ios_via_push_notification_getter", () => {
+    // Regression for iOS launch SIGABRT:
+    // Metro compiles `import("react-native")` to `r.importAll(rn)`, which invokes
+    // every lazy getter in react-native/index.js — including removed `PushNotificationIOS`,
+    // which calls `new NativeEventEmitter(null)` and triggers a fatal Invariant Violation on iOS.
+    const srcRoot = path.resolve(__dirname, "..", "..");
+    const stack = [srcRoot];
+    const dynamicRnImports: string[] = [];
+
+    while (stack.length > 0) {
+      const dir = stack.pop()!;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name !== "__tests__") {
+            stack.push(full);
+          }
+          continue;
+        }
+        if (!entry.name.endsWith(".ts") && !entry.name.endsWith(".tsx")) {
+          continue;
+        }
+        const content = fs.readFileSync(full, "utf8");
+        if (/\bimport\s*\(\s*["']react-native["']\s*\)/.test(content)) {
+          dynamicRnImports.push(path.relative(srcRoot, full));
+        }
+      }
+    }
+
+    expect(dynamicRnImports).toEqual([]);
+
+    const appSrc = fs.readFileSync(path.join(srcRoot, "App.tsx"), "utf8");
+    expect(appSrc).toContain("addAppStateListener:");
+
+    const apiClientSrc = fs.readFileSync(
+      path.join(srcRoot, "services", "apiClient.ts"),
+      "utf8",
+    );
+    expect(apiClientSrc).not.toContain("new URLSearchParams(");
+  });
 });

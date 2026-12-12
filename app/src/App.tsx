@@ -363,7 +363,9 @@ function KartPilotRootContent({ webContext }: AppProps) {
   // 3. Local iOS due-date notification scheduler
   useEffect(() => {
     if (!prefsLoaded || !prefs.notificationsEnabled) return;
-    void syncLocalNotifications(statements, cards);
+    void syncLocalNotifications(statements, cards).catch(() => {
+      // Non-fatal: keep app running if notification permissions or module fail
+    });
   }, [cards, prefs.notificationsEnabled, prefsLoaded, statements]);
 
   const hasWebShellUpdater = Boolean(webContext?.onRequestUpdateCheck);
@@ -398,6 +400,17 @@ function KartPilotRootContent({ webContext }: AppProps) {
       authToken,
       currentReleaseHash: patcherConfig.releaseHash,
       pollIntervalMs: 5000,
+      addAppStateListener: (cb) => {
+        if (typeof AppState?.addEventListener !== "function") {
+          return () => {};
+        }
+        const appStateSub = AppState.addEventListener("change", (nextState) => {
+          cb(nextState);
+        });
+        return () => {
+          appStateSub.remove();
+        };
+      },
       onStatusChange: (status) => {
         setWatcherStatus(status);
       },
